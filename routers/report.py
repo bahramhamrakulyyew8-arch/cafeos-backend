@@ -1,0 +1,492 @@
+"""CaféOS — Роутер отчётов и кассовых смен"""
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session, joinedload
+from sqlalchemy import func
+from datetime import date, datetime
+from database import get_db
+from models import (
+    Order, OrderStatus, OrderType, PaymentMethod, OrderItem, MenuItem,
+    User, Debt, Expense, CashShift, Table, TableStatus, Hall, SupplierInvoice, UserRole
+)
+from routers.auth import get_current_user, require_manager_or_admin, require_permission
+from models import User as UserModel
+from pydantic import BaseModel
+from typing import Optional
+
+router = APIRouter()
+
+
+# ── Кассовая смена ───────────────────────────────────────────────
+
+class CashboxOpen(BaseModel):
+    opening_cash: float = 0
+    note: Optional[str] = None
+
+class CashboxClose(BaseModel):
+    closing_cash: float = 0
+    note: Optional[str] = None
+
+
+@router.get("/cashbox/status")
+def cashbox_status(db: Session = Depends(get_db), user: UserModel = Depends(get_current_user)):
+    """Статус кассы — открыта или закрыта"""
+    today = date.today().isoformat()
+    shift = db.query(CashShift).filter(
+        CashShift.day_date == today, CashShift.is_open == True
+    ).first()
+    return {
+        "is_open": shift is not None,
+        "shift_id": shift.id if shift else None,
+        "opened_by": shift.opener.full_name if shift and shift.opener else None,
+        "opened_at": shift.opened_at.isoformat() if shift and shift.opened_at else None,
+        "day_date": today,
+    }
+
+
+@router.post("/cashbox/open")
+def cashbox_open(
+    data: CashboxOpen,
+    db: Session = Depends(get_db),
+    user: UserModel = Depends(require_permission("cashbox_open"))
+):
+    """Открыть кассу"""
+    today = date.today().isoformat()
+    existing = db.query(CashShift).filter(
+        CashShift.day_date == today, CashShift.is_open == True
+    ).first()
+    if existing:
+        raise HTTPException(400, f"Касса уже открыта (открыл {existing.opener.full_name if existing.opener else '?'})")
+
+    shift = CashShift(
+        opened_by=user.id,
+        day_date=today,
+        is_open=True,
+        opening_cash=data.opening_cash,
+        note=data.note,
+    )
+    db.add(shift)
+    db.commit()
+    return {"success": True, "message": f"Касса открыта. Наличные: {data.opening_cash:.0f} m", "shift_id": shift.id}
+
+
+@router.post("/cashbox/close")
+def cashbox_close(
+    data: CashboxClose,
+    db: Session = Depends(get_db),
+    user: UserModel = Depends(require_permission("cashbox_close"))
+):
+    """Закрыть кассу"""
+    today = date.today().isoformat()
+    shift = db.query(CashShift).filter(
+        CashShift.day_date == today, CashShift.is_open == True
+    ).first()
+    if not shift:
+        raise HTTPException(400, "Касса не открыта")
+
+    # Проверить незакрытые заказы
+    open_orders = db.query(Order).filter(
+        Order.day_date == today,
+        Order.status.in_([OrderStatus.new, OrderStatus.cooking, OrderStatus.ready])
+    ).all()
+    if open_orders:
+        nums = [f"#{o.order_number}" for o in open_orders[:5]]
+        more = f" и ещё {len(open_orders)-5}" if len(open_orders) > 5 else ""
+        raise HTTPException(400, f"Есть незакрытые заказы: {', '.join(nums)}{more}")
+
+    shift.is_open = False
+    shift.closed_by = user.id
+    shift.closed_at = datetime.utcnow()
+    shift.closing_cash = data.closing_cash
+    if data.note:
+        shift.note = (shift.note or "") + f" | Закрытие: {data.note}"
+    db.commit()
+    return {"success": True, "message": f"Касса закрыта. Наличные: {data.closing_cash:.0f} m"}
+
+
+@router.get("/dashboard")
+def get_dashboard_data(
+    db: Session = Depends(get_db),
+    user: UserModel = Depends(get_current_user)
+):
+    """Все данные для дашборда за 1 запрос (оптимизация — вместо 6 отдельных)"""
+    today = date.today().isoformat()
+
+    # 1. Отчёт за день
+    closed_statuses = [OrderStatus.paid, OrderStatus.debt, OrderStatus.free]
+    orders = db.query(Order).options(
+        joinedload(Order.waiter), joinedload(Order.table), joinedload(Order.items)
+    ).filter(Order.day_date == today, Order.status.in_(closed_statuses)).all()
+
+    active_orders_q = db.query(Order).options(
+        joinedload(Order.waiter), joinedload(Order.table), joinedload(Order.items)
+    ).filter(Order.day_date == today, Order.status.in_([OrderStatus.new, OrderStatus.cooking, OrderStatus.ready]))
+
+    # Фильтрация — показать все заказы если admin/manager или есть право orders_view_all
+    from routers.auth import user_has_permission
+    can_view_all = user.role in [UserRole.admin, UserRole.manager] or user_has_permission(user, "orders_view_all")
+    if not can_view_all:
+        active_orders_q = active_orders_q.filter(Order.waiter_id == user.id)
+
+    active_list = active_orders_q.order_by(Order.created_at).all()
+
+    revenue = sum((o.total_amount - (o.discount_amount or 0)) for o in orders if o.status == OrderStatus.paid)
+    debt_total = sum((o.total_amount - (o.discount_amount or 0)) for o in orders if o.status == OrderStatus.debt)
+    discounts = sum((o.discount_amount or 0) for o in orders)
+    paid_orders = [o for o in orders if o.status == OrderStatus.paid]
+    avg_check = (revenue / len(paid_orders)) if paid_orders else 0
+
+    cash = sum(o.total_amount for o in orders if o.payment_method == PaymentMethod.cash)
+    card = sum(o.total_amount for o in orders if o.payment_method == PaymentMethod.card)
+    transfer = sum(o.total_amount for o in orders if o.payment_method == PaymentMethod.transfer)
+
+    # 2. Расходы за день
+    day_expenses = db.query(Expense).filter(Expense.day_date == today, Expense.owner_withdrawal == False).all()
+    total_expenses = sum(e.amount for e in day_expenses)
+
+    # 3. Столы + залы
+    tables = db.query(Table).options(joinedload(Table.hall)).order_by(Table.number).all()
+    halls = db.query(Hall).order_by(Hall.sort_order).all()
+
+    tables_data = []
+    for t in tables:
+        active_order = None
+        for ao in active_list:
+            if ao.table_id == t.id:
+                active_order = ao
+                break
+        tables_data.append({
+            "id": t.id, "number": t.number, "name": t.name, "capacity": t.capacity,
+            "status": t.status.value, "hall_id": t.hall_id,
+            "hall_name": t.hall.name if t.hall else None,
+            "active_order_id": active_order.id if active_order else None,
+            "reserved_name": getattr(t, 'reserved_for', None), "reserved_at": t.reserved_at,
+        })
+
+    # 4. Долги
+    client_debts = db.query(Debt).filter(Debt.is_paid == False).all()
+    supplier_debts = db.query(SupplierInvoice).filter(SupplierInvoice.is_paid == False).all()
+
+    # 5. Касса
+    shift = db.query(CashShift).filter(CashShift.day_date == today, CashShift.is_open == True).first()
+
+    # Активные заказы в формате dict
+    from routers.orders import order_to_dict
+    active_dicts = [order_to_dict(o) for o in active_list]
+
+    return {
+        "report": {
+            "date": today,
+            "orders_count": len(orders),
+            "active_orders": len(active_list),
+            "total_revenue": round(revenue, 2),
+            "total_debt": round(debt_total, 2),
+            "total_discounts": round(discounts, 2),
+            "grand_total": round(revenue + debt_total, 2),
+            "avg_check": round(avg_check, 2),
+            "cash": round(cash, 2), "card": round(card, 2), "transfer": round(transfer, 2),
+            "total_expenses": round(total_expenses, 2),
+            "net_profit": round(revenue - total_expenses, 2),
+        },
+        "orders": active_dicts,
+        "tables": tables_data,
+        "halls": [{"id": h.id, "name": h.name, "sort_order": h.sort_order} for h in halls],
+        "debts": {
+            "clients": [{"id": d.id, "client_name": d.client_name, "amount": d.amount, "paid_amount": d.paid_amount} for d in client_debts],
+            "suppliers": [{"id": s.id, "supplier": s.supplier, "amount": s.amount, "paid_amount": s.paid_amount} for s in supplier_debts],
+            "client_total": round(sum(d.amount - d.paid_amount for d in client_debts), 2),
+            "supplier_total": round(sum(s.amount - s.paid_amount for s in supplier_debts), 2),
+        },
+        "expenses_summary": {
+            "total": round(total_expenses, 2),
+            "by_category": {},
+        },
+        "cashbox": {
+            "is_open": shift is not None,
+            "opened_by": shift.opener.full_name if shift and shift.opener else None,
+        },
+    }
+
+
+@router.get("/day")
+def get_day_report(
+    report_date: str = None,
+    db: Session = Depends(get_db),
+    user: UserModel = Depends(get_current_user)
+):
+    """Отчёт за день"""
+    day = report_date or date.today().isoformat()
+
+    closed_statuses = [OrderStatus.paid, OrderStatus.debt, OrderStatus.free]
+    orders = db.query(Order).filter(
+        Order.day_date == day,
+        Order.status.in_(closed_statuses)
+    ).all()
+
+    # Также считаем активные заказы
+    active_orders = db.query(Order).filter(
+        Order.day_date == day,
+        Order.status.in_([OrderStatus.new])
+    ).all()
+
+    total_revenue = sum(
+        (o.total_amount - (o.discount_amount or 0)) for o in orders if o.status == OrderStatus.paid
+    )
+    total_debt = sum(
+        (o.total_amount - (o.discount_amount or 0)) for o in orders if o.status == OrderStatus.debt
+    )
+    total_free = sum(
+        o.total_amount for o in orders if o.status == OrderStatus.free
+    )
+    total_discounts = sum(
+        (o.discount_amount or 0) for o in orders
+    )
+
+    # По способам оплаты
+    cash = sum(o.total_amount for o in orders if o.payment_method == PaymentMethod.cash)
+    card = sum(o.total_amount for o in orders if o.payment_method == PaymentMethod.card)
+    transfer = sum(o.total_amount for o in orders if o.payment_method == PaymentMethod.transfer)
+
+    # По типам
+    dine_count = sum(1 for o in orders if o.order_type == OrderType.dine)
+    takeaway_count = sum(1 for o in orders if o.order_type == OrderType.takeaway)
+
+    # Средний чек
+    paid_orders = [o for o in orders if o.status == OrderStatus.paid]
+    avg_check = (total_revenue / len(paid_orders)) if paid_orders else 0
+
+    # По официантам
+    waiters = {}
+    for o in orders:
+        if o.waiter:
+            wid = o.waiter_id
+            if wid not in waiters:
+                waiters[wid] = {"name": o.waiter.full_name, "orders": 0, "revenue": 0.0}
+            waiters[wid]["orders"] += 1
+            if o.status == OrderStatus.paid:
+                waiters[wid]["revenue"] += o.total_amount
+
+    # Топ блюд
+    dish_counts = {}
+    for o in orders:
+        for item in o.items:
+            name = item.menu_item.name_ru if item.menu_item else "?"
+            cat = item.menu_item.category if item.menu_item else "food"
+            key = (name, cat)
+            dish_counts[key] = dish_counts.get(key, 0) + item.quantity
+
+    top_dishes = sorted(
+        [{"name": k[0], "category": k[1], "count": v} for k, v in dish_counts.items()],
+        key=lambda x: x["count"], reverse=True
+    )
+
+    # Расходы за день
+    day_expenses = db.query(Expense).filter(
+        Expense.day_date == day,
+        Expense.owner_withdrawal == False
+    ).all()
+    total_expenses = sum(e.amount for e in day_expenses)
+
+    return {
+        "date": day,
+        "orders_count": len(orders),
+        "total_orders": len(orders) + len(active_orders),
+        "active_orders": len(active_orders),
+        "dine_count": dine_count,
+        "takeaway_count": takeaway_count,
+        "total_revenue": round(total_revenue, 2),
+        "total_debt": round(total_debt, 2),
+        "total_free": round(total_free, 2),
+        "total_discounts": round(total_discounts, 2),
+        "grand_total": round(total_revenue + total_debt, 2),
+        "avg_check": round(avg_check, 2),
+        "cash": round(cash, 2),
+        "card": round(card, 2),
+        "transfer": round(transfer, 2),
+        "total_expenses": round(total_expenses, 2),
+        "net_profit": round(total_revenue - total_expenses, 2),
+        "by_waiter": list(waiters.values()),
+        "top_dishes": top_dishes[:10],
+        "orders": [
+            {
+                "id": o.id, "number": o.order_number,
+                "table": o.table.number if o.table else None,
+                "waiter": o.waiter.full_name if o.waiter else None,
+                "total": o.total_amount, "status": o.status.value,
+                "payment": o.payment_method.value if o.payment_method else None,
+                "type": o.order_type.value if o.order_type else None,
+                "closed_at": o.closed_at.isoformat() if o.closed_at else None
+            }
+            for o in orders
+        ]
+    }
+
+
+@router.post("/close-day")
+def close_day(db: Session = Depends(get_db),
+              user: UserModel = Depends(require_permission("cashbox_close"))):
+    """Закрытие кассы (обратная совместимость — вызывает cashbox/close)"""
+    return cashbox_close(CashboxClose(), db=db, user=user)
+
+
+@router.get("/my-sales")
+def get_my_sales(
+    report_date: str = None,
+    db: Session = Depends(get_db),
+    user: UserModel = Depends(get_current_user)
+):
+    """Мини-отчёт официанта — его продажи за день"""
+    day = report_date or date.today().isoformat()
+
+    orders = db.query(Order).filter(
+        Order.waiter_id == user.id,
+        Order.day_date == day,
+        Order.status.in_([OrderStatus.paid, OrderStatus.debt, OrderStatus.free])
+    ).all()
+
+    active = db.query(Order).filter(
+        Order.waiter_id == user.id,
+        Order.day_date == day,
+        Order.status == OrderStatus.new
+    ).all()
+
+    revenue = sum(o.total_amount for o in orders if o.status == OrderStatus.paid)
+    debt_total = sum(o.total_amount for o in orders if o.status == OrderStatus.debt)
+    tables_served = len(set(o.table_id for o in orders if o.table_id))
+
+    return {
+        "date": day,
+        "waiter": user.full_name,
+        "closed_orders": len(orders),
+        "active_orders": len(active),
+        "revenue": round(revenue, 2),
+        "debt_total": round(debt_total, 2),
+        "tables_served": tables_served,
+        "total_items": sum(
+            sum(i.quantity for i in o.items if not i.is_cancelled)
+            for o in orders
+        ),
+    }
+
+
+# ── Бекап БД ─────────────────────────────────────────────────
+
+class BackupRequest(BaseModel):
+    admin_password: str
+
+@router.post("/backup/create")
+def create_backup(
+    data: BackupRequest,
+    db: Session = Depends(get_db),
+    user: UserModel = Depends(require_permission("settings"))
+):
+    """Создать бекап БД (требует пароль администратора)"""
+    from routers.auth import verify_password
+    if user.role.value != 'admin':
+        raise HTTPException(403, "Только администратор может создавать бекапы")
+    if not verify_password(data.admin_password, user.password):
+        raise HTTPException(403, "Неверный пароль")
+    
+    import subprocess, os
+    from database import DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASS
+    
+    backup_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "backups")
+    os.makedirs(backup_dir, exist_ok=True)
+    
+    filename = f"cafeos_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.sql"
+    filepath = os.path.join(backup_dir, filename)
+    
+    env = os.environ.copy()
+    env["PGPASSWORD"] = DB_PASS
+    
+    try:
+        result = subprocess.run(
+            ["pg_dump", "-h", DB_HOST, "-p", DB_PORT, "-U", DB_USER, "-d", DB_NAME, "-f", filepath],
+            env=env, capture_output=True, text=True, timeout=60
+        )
+        if result.returncode != 0:
+            raise HTTPException(500, f"Ошибка pg_dump: {result.stderr}")
+    except FileNotFoundError:
+        raise HTTPException(500, "pg_dump не найден. Убедитесь что PostgreSQL установлен и доступен в PATH")
+    
+    return {"success": True, "filename": filename, "path": filepath}
+
+
+@router.post("/backup/restore")
+def restore_backup(
+    data: BackupRequest,
+    filename: str = "",
+    db: Session = Depends(get_db),
+    user: UserModel = Depends(require_permission("settings"))
+):
+    """Восстановить бекап (требует пароль администратора)"""
+    from routers.auth import verify_password
+    if user.role.value != 'admin':
+        raise HTTPException(403, "Только администратор")
+    if not verify_password(data.admin_password, user.password):
+        raise HTTPException(403, "Неверный пароль")
+    
+    import subprocess, os
+    from database import DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASS
+    
+    backup_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "backups")
+    filepath = os.path.join(backup_dir, filename)
+    if not os.path.exists(filepath):
+        raise HTTPException(404, f"Файл бекапа не найден: {filename}")
+    
+    env = os.environ.copy()
+    env["PGPASSWORD"] = DB_PASS
+    
+    try:
+        result = subprocess.run(
+            ["psql", "-h", DB_HOST, "-p", DB_PORT, "-U", DB_USER, "-d", DB_NAME, "-f", filepath],
+            env=env, capture_output=True, text=True, timeout=120
+        )
+    except FileNotFoundError:
+        raise HTTPException(500, "psql не найден")
+    
+    return {"success": True, "message": f"Бекап {filename} восстановлен"}
+
+
+@router.get("/backup/list")
+def list_backups(user: UserModel = Depends(require_permission("settings"))):
+    """Список доступных бекапов"""
+    import os
+    backup_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "backups")
+    if not os.path.exists(backup_dir):
+        return {"backups": []}
+    files = []
+    for f in sorted(os.listdir(backup_dir), reverse=True):
+        if f.endswith(".sql"):
+            path = os.path.join(backup_dir, f)
+            size_mb = os.path.getsize(path) / (1024 * 1024)
+            files.append({"filename": f, "size_mb": round(size_mb, 2)})
+    return {"backups": files}
+
+
+@router.post("/backup/clear-db")
+def clear_database(
+    data: BackupRequest,
+    db: Session = Depends(get_db),
+    user: UserModel = Depends(require_permission("settings"))
+):
+    """Полная очистка БД (требует пароль администратора). Таблицы сохраняются."""
+    from routers.auth import verify_password
+    if user.role.value != 'admin':
+        raise HTTPException(403, "Только администратор")
+    if not verify_password(data.admin_password, user.password):
+        raise HTTPException(403, "Неверный пароль")
+    
+    from sqlalchemy import text
+    tables_to_clear = [
+        "cogs_entries", "receipts", "stock_write_offs", "finance_transactions",
+        "salary_components", "order_items", "orders", "debts", "expenses",
+        "supplier_invoices", "stock_receipts", "cash_shifts", "cash_balances",
+        "attendance"
+    ]
+    for t in tables_to_clear:
+        try:
+            db.execute(text(f"DELETE FROM {t}"))
+        except Exception:
+            pass
+    db.commit()
+    return {"success": True, "message": "База данных очищена (пользователи и меню сохранены)"}
