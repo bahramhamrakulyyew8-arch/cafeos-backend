@@ -19,9 +19,15 @@ DATABASE_URL = f"postgresql://{DB_USER}:{DB_PASS}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
 
 engine = create_engine(
     DATABASE_URL,
-    pool_size=20,
-    max_overflow=10,
+    # На 20–30 одновременных терминалов 20 соединений в пуле было мало —
+    # частые блокировки в час пик. Поднимаем до 40 + 40 в overflow и
+    # включаем pool_recycle/use_lifo для поведения LIFO (горячие соединения
+    # переиспользуются чаще).
+    pool_size=40,
+    max_overflow=40,
     pool_pre_ping=True,
+    pool_recycle=1800,
+    pool_use_lifo=True,
     echo=False,
     connect_args={"client_encoding": "utf8"}
 )
@@ -68,6 +74,25 @@ def run_migrations():
             pass
 
         changes = []
+
+        # --- ENUM userrole: добавляем значение 'other' для роли «Прочие» ---
+        try:
+            res = conn.execute(text(
+                "SELECT 1 FROM pg_type t "
+                "JOIN pg_enum e ON e.enumtypid = t.oid "
+                "WHERE t.typname = 'userrole' AND e.enumlabel = 'other'"
+            )).fetchone()
+            if not res:
+                # ALTER TYPE ... ADD VALUE требует автокоммита (нельзя
+                # внутри транзакции). Открываем отдельное соединение.
+                with engine.connect() as ac:
+                    ac = ac.execution_options(isolation_level="AUTOCOMMIT")
+                    ac.execute(text("ALTER TYPE userrole ADD VALUE IF NOT EXISTS 'other'"))
+                changes.append("Enum userrole: добавлено значение 'other'")
+        except Exception:
+            # на пустой БД enum ещё не создан — Base.metadata.create_all
+            # создаст его сразу со всеми значениями
+            pass
 
         # --- Таблица positions (должности) ---
         if not _table_exists(conn, "positions"):
@@ -208,6 +233,24 @@ def run_migrations():
             conn.execute(text("ALTER TABLE attendance ADD COLUMN note VARCHAR(200)"))
             changes.append("Колонка attendance.note добавлена")
 
+        # --- Колонка menu_items.composition (ручной состав) ---
+        if _table_exists(conn, "menu_items") and not _column_exists(conn, "menu_items", "composition"):
+            conn.execute(text("ALTER TABLE menu_items ADD COLUMN composition TEXT"))
+            changes.append("Колонка menu_items.composition добавлена")
+
+        # --- Колонка user_sessions.last_seen (heartbeat для онлайн-терминалов) ---
+        if _table_exists(conn, "user_sessions") and not _column_exists(conn, "user_sessions", "last_seen"):
+            conn.execute(text(
+                "ALTER TABLE user_sessions ADD COLUMN last_seen TIMESTAMP WITH TIME ZONE"
+            ))
+            # инициализируем существующие строки created_at, чтобы старые
+            # сессии «погасли» через TTL вместо мгновенного online=false.
+            conn.execute(text(
+                "UPDATE user_sessions SET last_seen = COALESCE(created_at, NOW()) "
+                "WHERE last_seen IS NULL"
+            ))
+            changes.append("Колонка user_sessions.last_seen добавлена")
+
         # ========== СТАНДАРТНЫЕ МИГРАЦИИ (halls, tables, orders и т.д.) ==========
         # --- Таблица halls ---
         if not _table_exists(conn, "halls"):
@@ -244,6 +287,32 @@ def run_migrations():
         if _table_exists(conn, "tables") and not _column_exists(conn, "tables", "reserved_at"):
             conn.execute(text("ALTER TABLE tables ADD COLUMN reserved_at TIMESTAMP"))
             changes.append("Колонка tables.reserved_at добавлена")
+
+        # --- Колонка tables.reserved_phone (телефон гостя при брони) ---
+        if _table_exists(conn, "tables") and not _column_exists(conn, "tables", "reserved_phone"):
+            conn.execute(text("ALTER TABLE tables ADD COLUMN reserved_phone VARCHAR(40)"))
+            changes.append("Колонка tables.reserved_phone добавлена")
+
+        # --- Колонка halls.zone_type (hall/terrace/cabin) ---
+        if _table_exists(conn, "halls") and not _column_exists(conn, "halls", "zone_type"):
+            conn.execute(text(
+                "ALTER TABLE halls ADD COLUMN zone_type VARCHAR(20) DEFAULT 'hall'"
+            ))
+            # Угадаем тип для существующих залов по имени, чтобы UI
+            # правильно сгруппировал «старые» данные на дашборде.
+            conn.execute(text(
+                "UPDATE halls SET zone_type = 'cabin' "
+                "WHERE zone_type IS NULL AND lower(name) LIKE '%кабин%'"
+            ))
+            conn.execute(text(
+                "UPDATE halls SET zone_type = 'terrace' "
+                "WHERE zone_type IS NULL AND "
+                "(lower(name) LIKE '%терас%' OR lower(name) LIKE '%терр%')"
+            ))
+            conn.execute(text(
+                "UPDATE halls SET zone_type = 'hall' WHERE zone_type IS NULL"
+            ))
+            changes.append("Колонка halls.zone_type добавлена")
 
         # --- Колонка orders.day_date ---
         if _table_exists(conn, "orders") and not _column_exists(conn, "orders", "day_date"):
@@ -611,6 +680,281 @@ def run_migrations():
                 )
             """))
             changes.append("Таблица cash_shifts создана")
+
+        # ========== v2 долгов: контрагенты + журналы частичных платежей ==========
+        # Таблица clients
+        if not _table_exists(conn, "clients"):
+            conn.execute(text("""
+                CREATE TABLE clients (
+                    id SERIAL PRIMARY KEY,
+                    name VARCHAR(200) NOT NULL,
+                    phone VARCHAR(30),
+                    note TEXT,
+                    created_at TIMESTAMP DEFAULT NOW()
+                )
+            """))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_clients_name ON clients(name)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_clients_phone ON clients(phone)"))
+            changes.append("Таблица clients создана")
+
+        # Таблица suppliers
+        if not _table_exists(conn, "suppliers"):
+            conn.execute(text("""
+                CREATE TABLE suppliers (
+                    id SERIAL PRIMARY KEY,
+                    name VARCHAR(200) NOT NULL,
+                    phone VARCHAR(30),
+                    inn VARCHAR(30),
+                    note TEXT,
+                    created_at TIMESTAMP DEFAULT NOW()
+                )
+            """))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_suppliers_name ON suppliers(name)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_suppliers_phone ON suppliers(phone)"))
+            changes.append("Таблица suppliers создана")
+
+        # Колонка debts.client_id
+        if _table_exists(conn, "debts") and not _column_exists(conn, "debts", "client_id"):
+            conn.execute(text("ALTER TABLE debts ADD COLUMN client_id INTEGER"))
+            try:
+                conn.execute(text(
+                    "ALTER TABLE debts ADD CONSTRAINT fk_debts_client "
+                    "FOREIGN KEY (client_id) REFERENCES clients(id) ON DELETE SET NULL"
+                ))
+            except Exception:
+                pass
+            try:
+                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_debts_client_id ON debts(client_id)"))
+            except Exception:
+                pass
+            changes.append("Колонка debts.client_id добавлена")
+
+        # Колонка supplier_invoices.supplier_id
+        if _table_exists(conn, "supplier_invoices") and not _column_exists(conn, "supplier_invoices", "supplier_id"):
+            conn.execute(text("ALTER TABLE supplier_invoices ADD COLUMN supplier_id INTEGER"))
+            try:
+                conn.execute(text(
+                    "ALTER TABLE supplier_invoices ADD CONSTRAINT fk_sinv_supplier "
+                    "FOREIGN KEY (supplier_id) REFERENCES suppliers(id) ON DELETE SET NULL"
+                ))
+            except Exception:
+                pass
+            try:
+                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_sinv_supplier_id ON supplier_invoices(supplier_id)"))
+            except Exception:
+                pass
+            changes.append("Колонка supplier_invoices.supplier_id добавлена")
+
+        # Колонка expenses.paid_amount
+        if _table_exists(conn, "expenses") and not _column_exists(conn, "expenses", "paid_amount"):
+            conn.execute(text("ALTER TABLE expenses ADD COLUMN paid_amount FLOAT DEFAULT 0.0"))
+            # Для уже закрытых долгов считаем оплаченными полностью
+            conn.execute(text(
+                "UPDATE expenses SET paid_amount = amount "
+                "WHERE is_debt = TRUE AND debt_paid = TRUE AND (paid_amount IS NULL OR paid_amount = 0)"
+            ))
+            changes.append("Колонка expenses.paid_amount добавлена")
+
+        # Таблица debt_payments
+        if not _table_exists(conn, "debt_payments"):
+            conn.execute(text("""
+                CREATE TABLE debt_payments (
+                    id SERIAL PRIMARY KEY,
+                    debt_id INTEGER NOT NULL REFERENCES debts(id) ON DELETE CASCADE,
+                    amount FLOAT NOT NULL DEFAULT 0.0,
+                    method VARCHAR(20) DEFAULT 'cash',
+                    paid_by_user_id INTEGER REFERENCES users(id),
+                    note TEXT,
+                    finance_transaction_id INTEGER REFERENCES finance_transactions(id),
+                    created_at TIMESTAMP DEFAULT NOW()
+                )
+            """))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_debt_payments_debt_id ON debt_payments(debt_id)"))
+            changes.append("Таблица debt_payments создана")
+
+        # Таблица supplier_payments
+        if not _table_exists(conn, "supplier_payments"):
+            conn.execute(text("""
+                CREATE TABLE supplier_payments (
+                    id SERIAL PRIMARY KEY,
+                    supplier_invoice_id INTEGER NOT NULL REFERENCES supplier_invoices(id) ON DELETE CASCADE,
+                    amount FLOAT NOT NULL DEFAULT 0.0,
+                    method VARCHAR(20) DEFAULT 'cash',
+                    paid_by_user_id INTEGER REFERENCES users(id),
+                    note TEXT,
+                    finance_transaction_id INTEGER REFERENCES finance_transactions(id),
+                    created_at TIMESTAMP DEFAULT NOW()
+                )
+            """))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_sup_payments_invoice_id ON supplier_payments(supplier_invoice_id)"))
+            changes.append("Таблица supplier_payments создана")
+
+        # ---------- Автомиграция данных v2 долгов (идемпотентно через Settings) ----------
+        # Если флаг ещё не стоит — склеиваем существующие долги в клиентов/поставщиков
+        # и создаём по одной «legacy»-записи платежа на уже оплаченную часть долга.
+        try:
+            already_done = conn.execute(text(
+                "SELECT value FROM settings WHERE key = 'debts_v2_migrated'"
+            )).fetchone()
+        except Exception:
+            already_done = None
+
+        if not already_done and _table_exists(conn, "clients") and _table_exists(conn, "suppliers"):
+            # 1) Клиенты из Debt
+            try:
+                conn.execute(text("""
+                    INSERT INTO clients (name, phone, created_at)
+                    SELECT DISTINCT ON (LOWER(TRIM(client_name)), COALESCE(TRIM(client_phone), ''))
+                           TRIM(client_name),
+                           NULLIF(TRIM(client_phone), ''),
+                           MIN(created_at)
+                    FROM debts
+                    WHERE client_name IS NOT NULL AND TRIM(client_name) <> ''
+                    GROUP BY LOWER(TRIM(client_name)), COALESCE(TRIM(client_phone), ''),
+                             TRIM(client_name), NULLIF(TRIM(client_phone), '')
+                    ON CONFLICT DO NOTHING
+                """))
+            except Exception as e:
+                print(f"[Migration v2] seed clients: {e}")
+
+            # 2) Проставляем debts.client_id
+            try:
+                conn.execute(text("""
+                    UPDATE debts d SET client_id = c.id
+                    FROM clients c
+                    WHERE d.client_id IS NULL
+                      AND LOWER(TRIM(d.client_name)) = LOWER(TRIM(c.name))
+                      AND COALESCE(TRIM(d.client_phone), '') = COALESCE(TRIM(c.phone), '')
+                """))
+            except Exception as e:
+                print(f"[Migration v2] link debts→clients: {e}")
+
+            # 3) Поставщики из SupplierInvoice
+            try:
+                conn.execute(text("""
+                    INSERT INTO suppliers (name, created_at)
+                    SELECT DISTINCT ON (LOWER(TRIM(supplier)))
+                           TRIM(supplier),
+                           MIN(created_at)
+                    FROM supplier_invoices
+                    WHERE supplier IS NOT NULL AND TRIM(supplier) <> ''
+                    GROUP BY LOWER(TRIM(supplier)), TRIM(supplier)
+                    ON CONFLICT DO NOTHING
+                """))
+            except Exception as e:
+                print(f"[Migration v2] seed suppliers: {e}")
+
+            # 4) Проставляем supplier_invoices.supplier_id
+            try:
+                conn.execute(text("""
+                    UPDATE supplier_invoices si SET supplier_id = s.id
+                    FROM suppliers s
+                    WHERE si.supplier_id IS NULL
+                      AND si.supplier IS NOT NULL
+                      AND LOWER(TRIM(si.supplier)) = LOWER(TRIM(s.name))
+                """))
+            except Exception as e:
+                print(f"[Migration v2] link invoices→suppliers: {e}")
+
+            # 5) Legacy-записи для уже частично оплаченных долгов/накладных
+            try:
+                conn.execute(text("""
+                    INSERT INTO debt_payments (debt_id, amount, method, note, created_at)
+                    SELECT d.id, d.paid_amount, 'cash',
+                           'Историческое погашение (миграция v2)',
+                           COALESCE(d.paid_at, d.created_at)
+                    FROM debts d
+                    WHERE d.paid_amount > 0
+                      AND NOT EXISTS (SELECT 1 FROM debt_payments dp WHERE dp.debt_id = d.id)
+                """))
+            except Exception as e:
+                print(f"[Migration v2] seed legacy debt_payments: {e}")
+
+            try:
+                conn.execute(text("""
+                    INSERT INTO supplier_payments (supplier_invoice_id, amount, method, note, created_at)
+                    SELECT si.id, si.paid_amount, 'cash',
+                           'Историческая оплата (миграция v2)',
+                           COALESCE(si.paid_at, si.created_at)
+                    FROM supplier_invoices si
+                    WHERE si.paid_amount > 0
+                      AND NOT EXISTS (SELECT 1 FROM supplier_payments sp WHERE sp.supplier_invoice_id = si.id)
+                """))
+            except Exception as e:
+                print(f"[Migration v2] seed legacy supplier_payments: {e}")
+
+            # 6) Выставляем флаг
+            try:
+                conn.execute(text("""
+                    INSERT INTO settings (key, value)
+                    VALUES ('debts_v2_migrated', '1')
+                    ON CONFLICT (key) DO UPDATE SET value = '1'
+                """))
+                changes.append("Миграция долгов v2 выполнена (клиенты, поставщики, журналы платежей)")
+            except Exception as e:
+                print(f"[Migration v2] set flag: {e}")
+
+        # --- v3: индексы и уникальный ключ для orders ---
+        # Защищает от дубликатов order_number в один день при гонке
+        # двух одновременных POST /orders/ и ускоряет дашборд/отчёты.
+        try:
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_orders_day_date ON orders(day_date)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_orders_day_status ON orders(day_date, status)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_orders_created_at ON orders(created_at)"))
+            # Уникальный ключ создаём только если нет дублей в текущих данных.
+            dup = conn.execute(text(
+                "SELECT 1 FROM orders WHERE day_date IS NOT NULL "
+                "GROUP BY day_date, order_number HAVING COUNT(*) > 1 LIMIT 1"
+            )).fetchone()
+            if not dup:
+                conn.execute(text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_orders_day_number "
+                    "ON orders(day_date, order_number)"
+                ))
+                changes.append("Индексы и уникальный ключ uq_orders_day_number созданы")
+            else:
+                changes.append("[v3] Найдены дубликаты (day_date, order_number) — uq_orders_day_number пропущен")
+        except Exception as e:
+            print(f"[Migration v3] order indexes: {e}")
+
+        # --- v4: убрать глобальный UNIQUE на tables.number ---
+        # В старых схемах было ``number = Column(Integer, unique=True)``,
+        # из-за чего нельзя было создать два зала, в каждом из которых
+        # столы начинаются с №1. Сейчас номер столика уникален в пределах
+        # зала, поэтому глобальный uq-ключ убираем и заменяем на
+        # ``UNIQUE (hall_id, number)``.
+        try:
+            old = conn.execute(text(
+                "SELECT 1 FROM information_schema.table_constraints "
+                "WHERE table_name='tables' AND constraint_name='tables_number_key'"
+            )).fetchone()
+            if old:
+                conn.execute(text(
+                    "ALTER TABLE tables DROP CONSTRAINT tables_number_key"
+                ))
+                changes.append("[v4] tables_number_key (глобальный) удалён")
+            # Уникальность номера в пределах зала. Создаём только если
+            # нет конфликтов в существующих данных, чтобы миграция была
+            # идемпотентной и безопасной.
+            dup_t = conn.execute(text(
+                "SELECT 1 FROM tables WHERE hall_id IS NOT NULL "
+                "GROUP BY hall_id, number HAVING COUNT(*) > 1 LIMIT 1"
+            )).fetchone()
+            if not dup_t:
+                conn.execute(text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_tables_hall_number "
+                    "ON tables(hall_id, number)"
+                ))
+                if old:
+                    changes.append(
+                        "[v4] uq_tables_hall_number (hall_id, number) создан"
+                    )
+            else:
+                changes.append(
+                    "[v4] Дубликаты (hall_id, number) — uq_tables_hall_number пропущен"
+                )
+        except Exception as e:
+            print(f"[Migration v4] tables unique: {e}")
 
         conn.commit()
 

@@ -9,8 +9,11 @@ from typing import Optional
 from datetime import date
 
 from database import get_db
-from models import Expense, User
-from routers.auth import get_current_user, require_manager_or_admin, require_permission
+from models import Expense, FinanceTransaction, User
+from routers.auth import (
+    get_current_user, require_manager_or_admin, require_permission,
+    require_effective_permission,
+)
 
 router = APIRouter()
 
@@ -67,7 +70,7 @@ def get_expenses(
     category: Optional[str] = None,
     owner_withdrawal: Optional[bool] = None,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user)
+    user: User = Depends(require_effective_permission("expenses_view"))
 ):
     """Получить список расходов с фильтрацией"""
     query = db.query(Expense)
@@ -87,7 +90,7 @@ def get_expenses(
 def get_expenses_summary(
     day: Optional[str] = None,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user)
+    user: User = Depends(require_effective_permission("expenses_view"))
 ):
     """Сводка по расходам за день"""
     d = day or date.today().isoformat()
@@ -119,7 +122,7 @@ def get_expenses_summary(
 @router.get("/debts")
 def get_expense_debts(
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user)
+    user: User = Depends(require_effective_permission("expenses_view"))
 ):
     """Получить список неоплаченных долгов по операционным расходам"""
     items = db.query(Expense).filter(
@@ -164,6 +167,21 @@ def create_expense(
         owner_withdrawal=data.owner_withdrawal
     )
     db.add(e)
+    db.flush()
+
+    # Кассовая транзакция (фактическая выплата расхода из кассы).
+    # Личные изъятия владельца фиксируем отдельной категорией, чтобы не
+    # смешивать их с операционными расходами в отчётах по cashflow/P&L.
+    trans_category = "owner_withdrawal" if data.owner_withdrawal else "expense"
+    trans = FinanceTransaction(
+        type="expense",
+        category=trans_category,
+        amount=data.amount,
+        comment=f"Расход: {data.title}",
+        expense_id=e.id
+    )
+    db.add(trans)
+
     db.commit()
     db.refresh(e)
     return _to_dict(e)
@@ -214,6 +232,8 @@ def delete_expense(
     e = db.query(Expense).filter(Expense.id == expense_id).first()
     if not e:
         raise HTTPException(404, "Расход не найден")
+    # Удаляем связанные кассовые транзакции, чтобы cashflow оставался согласованным
+    db.query(FinanceTransaction).filter(FinanceTransaction.expense_id == expense_id).delete()
     db.delete(e)
     db.commit()
     return {"success": True}

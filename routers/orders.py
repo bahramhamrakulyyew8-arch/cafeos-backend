@@ -4,7 +4,8 @@ CaféOS — Роутер заказов (с отменой позиций и у�
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
-from sqlalchemy import func, desc
+from sqlalchemy import func, desc, text
+from sqlalchemy.exc import IntegrityError
 from pydantic import BaseModel
 from datetime import datetime, date
 from typing import Optional, List
@@ -20,12 +21,78 @@ from routers.auth import require_permission, require_any_permission, require_man
 router = APIRouter()
 
 
+# Множители для приведения единицы измерения к «грамм»/«мл»/«шт».
+# Если две единицы попадают в одну категорию, можно конвертировать
+# через общий множитель. Это нужно для смешанных рецептов: ингредиент
+# может быть в "г", а склад — в "кг" того же продукта.
+_UNIT_TO_BASE = {
+    # масса → грамм
+    "г": ("mass", 1.0),
+    "g": ("mass", 1.0),
+    "гр": ("mass", 1.0),
+    "кг": ("mass", 1000.0),
+    "kg": ("mass", 1000.0),
+    "мг": ("mass", 0.001),
+    # объём → мл
+    "мл": ("volume", 1.0),
+    "ml": ("volume", 1.0),
+    "л": ("volume", 1000.0),
+    "l": ("volume", 1000.0),
+    # штучные / порционные
+    "шт": ("count", 1.0),
+    "pcs": ("count", 1.0),
+    "порц": ("count", 1.0),
+    "порция": ("count", 1.0),
+}
+
+
+def _convert_qty(qty: float, from_unit: str, to_unit: str):
+    """Конвертирует количество ``qty`` из одной единицы в другую.
+
+    Возвращает ``None``, если единицы несовместимы (например, нельзя
+    перевести «шт» в «кг» без знания массы 1 шт). Это сигнал вызвавшему
+    коду пропустить списание со склада, а не упасть.
+    """
+    fu = (from_unit or "").strip().lower()
+    tu = (to_unit or "").strip().lower()
+    if fu == tu:
+        return float(qty)
+    fr = _UNIT_TO_BASE.get(fu)
+    to = _UNIT_TO_BASE.get(tu)
+    if not fr or not to:
+        return None
+    if fr[0] != to[0]:
+        return None
+    base = qty * fr[1]
+    return base / to[1]
+
+
 # ============================================================
 # СЧЁТЧИК НОМЕРОВ ЗАКАЗОВ (сбрасывается каждый день)
 # ============================================================
 
 def get_next_order_number(db: Session) -> int:
+    """Возвращает следующий номер заказа на сегодня.
+
+    Чтобы избежать race condition (две одновременные сессии видят
+    одинаковый max+1), берём advisory transaction lock в Postgres,
+    привязанный к хэшу строки даты. Лок снимается автоматически в
+    конце транзакции. На SQLite (локальные тесты) advisory нет —
+    fallback к простому SELECT MAX (его покрывает уникальный индекс
+    + retry на стороне create_order).
+    """
     today = date.today().isoformat()
+    try:
+        bind = db.get_bind()
+        if getattr(bind, "name", "") == "postgresql":
+            db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:k))"),
+                {"k": f"order_number:{today}"},
+            )
+    except Exception:
+        # Не валим выдачу номера, если advisory lock не сработал —
+        # уникальный индекс всё равно не даст дубль.
+        pass
     last = db.query(Order).filter(
         Order.day_date == today
     ).order_by(desc(Order.order_number)).first()
@@ -39,7 +106,10 @@ def get_next_order_number(db: Session) -> int:
 class OrderItemIn(BaseModel):
     menu_item_id: int
     quantity: int = 1
-    price: float
+    # Цена «снапшот» в момент заказа. Если клиент не передал — берём
+    # актуальную цену из MenuItem (защита от стейльных клиентов и
+    # автотестов; обычный POS всегда передаёт price).
+    price: Optional[float] = None
     comment: Optional[str] = None
 
 
@@ -65,6 +135,11 @@ class OrderPayment(BaseModel):
     client_name: Optional[str] = None
     client_phone: Optional[str] = None
     comment: Optional[str] = None
+    # Ручная скидка на момент оплаты. Переопределяет ранее посчитанную
+    # промо-скидку (order.discount_amount). Указывается либо в абсолютной
+    # сумме (m), либо в процентах от итоговой суммы заказа.
+    discount_amount: Optional[float] = None
+    discount_percent: Optional[float] = None
 
 
 class CancelItemRequest(BaseModel):
@@ -120,10 +195,22 @@ def get_orders(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     waiter_id: Optional[int] = None,
+    limit: int = 200,
+    offset: int = 0,
     db: Session = Depends(get_db),
-    user: User = Depends(require_permission("orders_view"))
+    # Доступ: либо явное право просмотра, либо роль умеет создавать/редактировать
+    # заказы (мобильный официант видит только СВОИ — фильтр ниже).
+    user: User = Depends(require_any_permission("orders_view", "orders_create", "orders_edit"))
 ):
-    """Список заказов с фильтрами"""
+    """Список заказов с фильтрами и пагинацией.
+
+    Возвращает `total` — общее количество строк, удовлетворяющих
+    фильтрам, и `orders` — текущую страницу. limit ограничен 1..1000.
+    """
+    if limit < 1: limit = 1
+    if limit > 1000: limit = 1000
+    if offset < 0: offset = 0
+
     q = db.query(Order)
 
     if status:
@@ -140,14 +227,22 @@ def get_orders(
     if not can_view_all:
         q = q.filter(Order.waiter_id == user.id)
 
-    orders = q.order_by(desc(Order.created_at)).limit(200).all()
-    return {"orders": [order_to_dict(o) for o in orders]}
+    total = q.count()
+    orders = q.order_by(desc(Order.created_at)).offset(offset).limit(limit).all()
+    return {
+        "orders": [order_to_dict(o) for o in orders],
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    }
 
 
 @router.get("/active")
 def get_active_orders(
     db: Session = Depends(get_db),
-    user: User = Depends(require_permission("orders_view"))
+    # Доступ: либо явное право просмотра, либо роль умеет создавать/редактировать
+    # заказы (мобильный официант видит только СВОИ — фильтр ниже).
+    user: User = Depends(require_any_permission("orders_view", "orders_create", "orders_edit"))
 ):
     """Активные заказы."""
     active_statuses = [OrderStatus.new, OrderStatus.cooking, OrderStatus.ready]
@@ -165,11 +260,16 @@ def get_active_orders(
 def get_order(
     order_id: int,
     db: Session = Depends(get_db),
-    user: User = Depends(require_permission("orders_view"))
+    # Официант имеет право редактировать свой заказ — значит должен иметь
+    # возможность открыть его карточку. Чужие заказы фильтруются ниже.
+    user: User = Depends(require_any_permission("orders_view", "orders_create", "orders_edit"))
 ):
     order = db.query(Order).filter(Order.id == order_id).first()
     if not order:
         raise HTTPException(404, "Заказ не найден")
+    can_view_all = user.role in [UserRole.admin, UserRole.manager] or user_has_permission(user, "orders_view_all", "orders_view")
+    if not can_view_all and order.waiter_id != user.id:
+        raise HTTPException(403, "Недостаточно прав для просмотра чужого заказа")
     return order_to_dict(order)
 
 
@@ -191,6 +291,16 @@ async def create_order(
     if not shift:
         raise HTTPException(400, "Касса закрыта. Откройте кассу перед принятием заказов.")
 
+    # Валидация позиций: пустых заказов и отрицательных количеств быть
+    # не должно — они только мусорят БД и ломают кассовые отчёты.
+    if not data.items:
+        raise HTTPException(400, "Нельзя создать пустой заказ")
+    for it in data.items:
+        if it.quantity <= 0:
+            raise HTTPException(400, f"Количество позиции должно быть положительным (получено {it.quantity})")
+        if it.price is not None and it.price < 0:
+            raise HTTPException(400, f"Цена позиции не может быть отрицательной (получено {it.price})")
+
     order = Order(
         order_number=get_next_order_number(db),
         table_id=data.table_id,
@@ -207,33 +317,45 @@ async def create_order(
     db.flush()
 
     total = 0.0
-    # Собираем категории для расчёта скидок
+    # Собираем категории и цены — если клиент не передал price, берём
+    # из MenuItem (защита от стейльных клиентов).
+    menu_cache = {}
     item_cats = {}
     for item_data in data.items:
         mi = db.query(MenuItem).filter(MenuItem.id == item_data.menu_item_id).first()
+        menu_cache[item_data.menu_item_id] = mi
         item_cats[item_data.menu_item_id] = mi.category if mi else None
 
     for item_data in data.items:
+        mi = menu_cache.get(item_data.menu_item_id)
+        price = item_data.price
+        if price is None:
+            price = float(mi.price) if mi else 0.0
         item = OrderItem(
             order_id=order.id,
             menu_item_id=item_data.menu_item_id,
             quantity=item_data.quantity,
-            price=item_data.price,
+            price=price,
             comment=item_data.comment
         )
         db.add(item)
-        total += item_data.quantity * item_data.price
+        total += item_data.quantity * price
 
     order.total_amount = total
 
     # Расчёт скидок через централизованную функцию
     try:
         from routers.promotions import _do_calculate, CalcRequest, CalcItem
+        def _resolved_price(it):
+            if it.price is not None:
+                return it.price
+            mi = menu_cache.get(it.menu_item_id)
+            return float(mi.price) if mi else 0.0
         calc_items = [
             CalcItem(
                 menu_item_id=it.menu_item_id,
                 quantity=it.quantity,
-                price=it.price,
+                price=_resolved_price(it),
                 category=item_cats.get(it.menu_item_id)
             )
             for it in data.items
@@ -261,7 +383,18 @@ async def create_order(
         if table:
             table.status = TableStatus.occupied
 
-    db.commit()
+    # Advisory lock в get_next_order_number должен предотвратить
+    # дубликаты, но на всякий случай отлавливаем IntegrityError по
+    # uq_orders_day_number и возвращаем понятную ошибку (фронт может
+    # повторить запрос).
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            409,
+            "Конфликт номера заказа (дубликат). Повторите попытку."
+        )
     db.refresh(order)
 
     # Уведомить все терминалы через WebSocket
@@ -321,6 +454,35 @@ async def pay_order(
     if not order:
         raise HTTPException(404, "Заказ не найден")
 
+    # Идемпотентность: повторный вызов pay_order не должен задваивать
+    # списание со склада, COGS, FT, долг и сервисный сбор. Если заказ
+    # уже закрыт — возвращаем 409.
+    if order.status in (OrderStatus.paid, OrderStatus.debt, OrderStatus.free):
+        raise HTTPException(
+            409,
+            f"Заказ #{order.order_number} уже закрыт ({order.status.value}). Повторная оплата не выполняется."
+        )
+
+    # Ручная скидка. Если передана — переопределяет промо-скидку.
+    # Валидация: одна из двух (amount xor percent); процент 0..100;
+    # сумма 0..total. Отрицательные — 400.
+    if data.discount_amount is not None or data.discount_percent is not None:
+        if data.discount_amount is not None and data.discount_percent is not None:
+            raise HTTPException(400, "Укажите либо сумму скидки, либо процент, не оба сразу")
+        total_before = order.total_amount or 0
+        if data.discount_percent is not None:
+            p = float(data.discount_percent)
+            if p < 0 or p > 100:
+                raise HTTPException(400, "Процент скидки должен быть в диапазоне 0..100")
+            order.discount_amount = round(total_before * p / 100.0, 2)
+        else:
+            a = float(data.discount_amount)
+            if a < 0:
+                raise HTTPException(400, "Скидка не может быть отрицательной")
+            if a > total_before:
+                raise HTTPException(400, f"Скидка {a} превышает сумму заказа {total_before}")
+            order.discount_amount = round(a, 2)
+
     order.payment_method = data.payment_method
     order.status = OrderStatus.debt if data.payment_method == PaymentMethod.debt else OrderStatus.paid
     order.closed_at = datetime.utcnow()
@@ -328,13 +490,22 @@ async def pay_order(
     if data.payment_method == PaymentMethod.free:
         order.status = OrderStatus.free
 
-    # Если в долг — создать запись долга
+    # Если в долг — создать запись долга (сумма = итог после скидки)
     if data.payment_method == PaymentMethod.debt:
+        debt_amount = (order.total_amount or 0) - (order.discount_amount or 0)
+        # v2 долгов: подцепляем/создаём контрагента-клиента
+        from routers.debts import find_or_create_client
+        cli = find_or_create_client(
+            db,
+            data.client_name or order.client_name or "Неизвестный",
+            data.client_phone or order.client_phone,
+        )
         debt = Debt(
             order_id=order.id,
+            client_id=cli.id if cli else None,
             client_name=data.client_name or order.client_name or "Неизвестный",
             client_phone=data.client_phone or order.client_phone,
-            amount=order.total_amount
+            amount=debt_amount
         )
         db.add(debt)
 
@@ -343,14 +514,17 @@ async def pay_order(
         active_at_table = db.query(Order).filter(
             Order.table_id == order.table_id,
             Order.id != order_id,
-            Order.status.in_([OrderStatus.new])
+            Order.status.in_([OrderStatus.new, OrderStatus.cooking, OrderStatus.ready])
         ).count()
         if active_at_table == 0:
             table = db.query(Table).filter(Table.id == order.table_id).first()
             if table:
                 table.status = TableStatus.empty
 
-    # Списать ингредиенты со склада по рецептам и сохранить себестоимость
+    # Списать ингредиенты со склада по рецептам и сохранить себестоимость.
+    # Калькуляция и склад опциональны: если у блюда нет рецепта — пропускаем
+    # (никаких COGS-записей не создаётся, что важно для заведений без
+    # калькуляции — отчёт о прибылях всё равно покажет выручку).
     try:
         for order_item in order.items:
             if order_item.is_cancelled:
@@ -367,33 +541,76 @@ async def pay_order(
             ).all()
             for ing in ingredients:
                 stock = db.query(StockItem).filter(StockItem.id == ing.stock_item_id).first()
-                if stock:
-                    stock_unit = (stock.unit or "кг").strip().lower()
-                    raw_qty = ing.quantity * order_item.quantity  # Всегда в граммах
+                if not stock:
+                    continue
+                stock_unit = (stock.unit or "кг").strip().lower()
+                ing_unit = (getattr(ing, "unit", None) or "г").strip().lower()
+                # Базовое количество в единице ингредиента, на всю позицию заказа
+                raw_qty = ing.quantity * order_item.quantity
 
-                    if stock_unit in ("кг", "kg"):
-                        deduct = raw_qty / 1000.0
-                    elif stock_unit in ("л", "l"):
-                        deduct = raw_qty / 1000.0
-                    else:
-                        deduct = raw_qty
+                # Перевод в единицу склада. Поддерживаем кг/г/л/мл/шт/порц.
+                # Если ingredient.unit совпадает со stock.unit — без перевода.
+                # Иначе пытаемся конвертировать через миллиграммовый/мл-эквивалент.
+                deduct = _convert_qty(raw_qty, ing_unit, stock_unit)
+                if deduct is None:
+                    # Несовместимые единицы (например, recipe в "шт", stock в "кг").
+                    # Списать нечем; логируем и пропускаем — это не должно
+                    # ломать оплату заказа.
+                    print(f"[stock] skip {stock.name}: unit mismatch "
+                          f"recipe={ing_unit} stock={stock_unit}")
+                    continue
 
-                    stock.quantity = max(0, stock.quantity - deduct)
-                    # Себестоимость: всегда в единице склада × цена за единицу
-                    item_cost += deduct * (stock.price_per_kg or 0)
+                new_qty = stock.quantity - deduct
+                if new_qty < 0:
+                    print(f"[stock] negative qty for {stock.name}: "
+                          f"was {stock.quantity}, needed {deduct} → 0")
+                    new_qty = 0
+                stock.quantity = new_qty
+                # Себестоимость: переводим списанное количество в единицу,
+                # за которую назначена цена (price_per_kg — за кг/л).
+                # Без перевода для "г"/"мл" cost получался завышен в 1000 раз.
+                _to_base = {"кг": 1.0, "г": 0.001, "л": 1.0, "мл": 0.001,
+                            "шт": 1.0, "порц": 1.0}
+                _factor = _to_base.get(stock_unit, 1.0)
+                item_cost += deduct * _factor * (stock.price_per_kg or 0)
 
-            # Сохраняем себестоимость
+            # Сохраняем себестоимость только если она положительная.
+            # При нулевой себест. (нет цен на ингредиенты) запись не нужна.
             if item_cost > 0:
                 cogs = COGSEntry(order_item_id=order_item.id, cost=item_cost)
                 db.add(cogs)
 
     except Exception as e:
+        # Не валим оплату заказа из-за проблем со складом.
         print(f"[Stock deduction error]: {e}")
         import traceback; traceback.print_exc()
 
-    # Начисляем сервисный сбор официанту только если оплата не в долг
+    # Финансовая транзакция «доход с заказа». Не для отчёта P&L (там
+    # используются Order.total_amount напрямую), а для cash-flow и
+    # CashBalance: без этой записи кассовые остатки не сходятся —
+    # выручка в кассе/карте/переводе нигде не учитывается.
+    paid_with_money = data.payment_method not in (PaymentMethod.debt, PaymentMethod.free)
+    net_total = (order.total_amount or 0) - (order.discount_amount or 0)
+    if paid_with_money and net_total > 0:
+        # Защита от дублирования: при повторном вызове pay_order не
+        # создавать второй FT для того же заказа.
+        existing_ft = db.query(FinanceTransaction).filter(
+            FinanceTransaction.order_id == order.id,
+            FinanceTransaction.category == "order_income",
+        ).first()
+        if not existing_ft:
+            db.add(FinanceTransaction(
+                type="income",
+                category="order_income",
+                employee_id=order.waiter_id,
+                amount=net_total,
+                comment=f"Оплата заказа #{order.order_number} ({data.payment_method.value})",
+                order_id=order.id,
+            ))
+
+    # Начисляем сервисный сбор официанту только при реальной оплате (не долг, не бесплатно)
     service_amount = 0.0
-    if data.payment_method != PaymentMethod.debt and order.waiter_id:
+    if paid_with_money and order.waiter_id:
         service_fee_percent = 10.0
         setting = db.query(Settings).filter(Settings.key == "service_fee_percent").first()
         if setting:
@@ -420,7 +637,7 @@ async def pay_order(
             db, order,
             payment_method=data.payment_method.value,
             discount=order.discount_amount or 0,
-            service_fee=service_amount if (data.payment_method != PaymentMethod.debt and order.waiter_id) else 0,
+            service_fee=service_amount,
         )
     except Exception as e:
         print(f"[Receipt creation warning]: {e}")
@@ -568,15 +785,21 @@ async def update_order_items(
 
     total = 0.0
     for item_data in items:
+        # Если клиент не прислал price (как в POST /orders/), берём
+        # актуальную цену из MenuItem — иначе total = qty * None упадёт 500.
+        price = item_data.price
+        if price is None:
+            mi = db.query(MenuItem).filter(MenuItem.id == item_data.menu_item_id).first()
+            price = mi.price if mi else 0.0
         item = OrderItem(
             order_id=order_id,
             menu_item_id=item_data.menu_item_id,
             quantity=item_data.quantity,
-            price=item_data.price,
+            price=price,
             comment=item_data.comment
         )
         db.add(item)
-        total += item_data.quantity * item_data.price
+        total += item_data.quantity * price
 
     order.total_amount = total
     db.commit()

@@ -3,7 +3,8 @@ CaféOS — Модели базы данных (таблицы PostgreSQL)
 """
 from sqlalchemy import (
     Column, Integer, String, Float, Boolean, DateTime,
-    ForeignKey, Text, Enum as SAEnum, JSON, Date, Time
+    ForeignKey, Text, Enum as SAEnum, JSON, Date, Time,
+    Index, UniqueConstraint
 )
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
@@ -18,6 +19,10 @@ class UserRole(str, enum.Enum):
     admin   = "admin"
     manager = "manager"
     waiter  = "waiter"
+    # «Прочие» — нестандартные сотрудники (повар, бариста, курьер,
+    # уборщик и т.д.). Прав по умолчанию не получает: набор
+    # ``permissions`` и ``position`` админ задаёт вручную.
+    other   = "other"
 
 class OrderStatus(str, enum.Enum):
     new      = "new"       # Новый
@@ -124,6 +129,11 @@ class UserSession(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     expires_at = Column(DateTime(timezone=True), nullable=False)
     is_active  = Column(Boolean, default=True)
+    # Heartbeat-метка: клиент бьёт `POST /auth/heartbeat` каждые 30 секунд,
+    # `/auth/active-sessions` фильтрует онлайн по `last_seen > now - TTL`,
+    # а не по факту наличия неистёкшего JWT (24 часа). Это закрывает
+    # баг «9 онлайн, по факту 1».
+    last_seen  = Column(DateTime(timezone=True), nullable=True)
 
     user = relationship("User", back_populates="sessions")
 
@@ -198,6 +208,10 @@ class Hall(Base):
     tables_count = Column(Integer, default=0)
     is_active  = Column(Boolean, default=True)
     sort_order = Column(Integer, default=0)
+    # Тип зоны: ``hall`` (зал), ``terrace`` (терраса), ``cabin`` (кабинка).
+    # На дашборде/экране столов кабинки сворачиваются в одну группу
+    # «Кабинки» со сводной шапкой, остальные типы показываются отдельно.
+    zone_type  = Column(String(20), nullable=True, default="hall")
 
     tables = relationship("Table", back_populates="hall")
 
@@ -213,12 +227,24 @@ class Table(Base):
     capacity   = Column(Integer, default=4)
     status     = Column(SAEnum(TableStatus), default=TableStatus.empty)
     hall_id    = Column(Integer, ForeignKey("halls.id"), nullable=True)
-    reserved_for = Column(String(100), nullable=True)
-    reserved_at  = Column(DateTime(timezone=True), nullable=True)
+    # ----- Бронь -----
+    # ``reserved_for``    — имя гостя.
+    # ``reserved_phone``  — телефон гостя (опционально).
+    # ``reserved_at``     — планируемое время прихода.
+    reserved_for   = Column(String(100), nullable=True)
+    reserved_phone = Column(String(40), nullable=True)
+    reserved_at    = Column(DateTime(timezone=True), nullable=True)
     is_active  = Column(Boolean, default=True)
 
     hall   = relationship("Hall", back_populates="tables")
     orders = relationship("Order", back_populates="table")
+
+    __table_args__ = (
+        # Номер стола уникален в пределах зала (не глобально).
+        # Глобальная уникальность ранее ломала создание новых залов,
+        # начинающих нумерацию с 1.
+        UniqueConstraint("hall_id", "number", name="uq_tables_hall_number"),
+    )
 
 # ============================================================
 # МЕНЮ
@@ -238,6 +264,10 @@ class MenuItem(Base):
     is_available = Column(Boolean, default=True)
     is_deleted  = Column(Boolean, default=False)
     sort_order  = Column(Integer, default=0)
+    # Состав блюда (без указания граммовок) — заполняется вручную, если
+    # калькуляция (Recipe) не ведётся. Если есть Recipe, его ингредиенты
+    # имеют приоритет (см. routers/menu.py:get_composition).
+    composition = Column(Text, nullable=True)
     created_at  = Column(DateTime(timezone=True), server_default=func.now())
 
     recipe      = relationship("Recipe", back_populates="menu_item", uselist=False)
@@ -265,8 +295,19 @@ class Order(Base):
     created_at    = Column(DateTime(timezone=True), server_default=func.now())
     updated_at    = Column(DateTime(timezone=True), onupdate=func.now())
     closed_at     = Column(DateTime(timezone=True), nullable=True)
-    day_date      = Column(String(10), nullable=True)
+    day_date      = Column(String(10), nullable=True, index=True)
     terminal_id   = Column(String(100), nullable=True)
+
+    __table_args__ = (
+        # Уникальность номера заказа в пределах дня — защита от race
+        # condition в get_next_order_number (две сессии могут прочитать
+        # одно и то же max+1; БД отвергнёт дубликат, ретрай создаст +1).
+        UniqueConstraint("day_date", "order_number", name="uq_orders_day_number"),
+        # Ускоряет фильтр дашборда/отчётов по статусу за день.
+        Index("ix_orders_day_status", "day_date", "status"),
+        # Ускоряет сортировку в /orders (created_at DESC).
+        Index("ix_orders_created_at", "created_at"),
+    )
 
     table   = relationship("Table", back_populates="orders")
     waiter  = relationship("User", back_populates="orders", foreign_keys=[waiter_id])
@@ -294,10 +335,27 @@ class OrderItem(Base):
 # ДОЛГИ (Клиенты)
 # ============================================================
 
+class Client(Base):
+    """Контрагент-клиент (должник). Один клиент — много долгов.
+
+    Добавлен в v2 долгов. Старые долги могут иметь client_id=None —
+    в таком случае используется client_name/phone из самого Debt.
+    """
+    __tablename__ = "clients"
+    id         = Column(Integer, primary_key=True, index=True)
+    name       = Column(String(200), nullable=False, index=True)
+    phone      = Column(String(30), nullable=True, index=True)
+    note       = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    debts = relationship("Debt", back_populates="client")
+
+
 class Debt(Base):
     __tablename__ = "debts"
     id           = Column(Integer, primary_key=True, index=True)
     order_id     = Column(Integer, ForeignKey("orders.id"), nullable=True)
+    client_id    = Column(Integer, ForeignKey("clients.id"), nullable=True, index=True)
     client_name  = Column(String(100), nullable=False)
     client_phone = Column(String(30), nullable=True)
     amount       = Column(Float, nullable=False)
@@ -308,7 +366,36 @@ class Debt(Base):
     paid_at      = Column(DateTime(timezone=True), nullable=True)
 
     order = relationship("Order")
+    client = relationship("Client", back_populates="debts")
     finance_transactions = relationship("FinanceTransaction", back_populates="debt")
+    payments = relationship("DebtPayment", back_populates="debt",
+                            cascade="all, delete-orphan",
+                            order_by="DebtPayment.created_at")
+
+
+class DebtPayment(Base):
+    """Журнал частичных погашений долга клиента.
+
+    Каждая строка = одна хозяйственная операция приёма денег от
+    клиента в счёт конкретного долга. Суммы из этой таблицы
+    агрегируются в Debt.paid_amount; FinanceTransaction создаётся
+    параллельно (по одной на каждый платёж + отдельно сервисный сбор).
+    """
+    __tablename__ = "debt_payments"
+    id           = Column(Integer, primary_key=True, index=True)
+    debt_id      = Column(Integer, ForeignKey("debts.id", ondelete="CASCADE"),
+                          nullable=False, index=True)
+    amount       = Column(Float, nullable=False, default=0.0)
+    method       = Column(String(20), default="cash")
+    paid_by_user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    note         = Column(Text, nullable=True)
+    finance_transaction_id = Column(Integer, ForeignKey("finance_transactions.id"),
+                                    nullable=True)
+    created_at   = Column(DateTime(timezone=True), server_default=func.now())
+
+    debt = relationship("Debt", back_populates="payments")
+    paid_by_user = relationship("User", foreign_keys=[paid_by_user_id])
+    finance_transaction = relationship("FinanceTransaction", foreign_keys=[finance_transaction_id])
 
 # ============================================================
 # СКЛАД
@@ -429,6 +516,7 @@ class Expense(Base):
     id         = Column(Integer, primary_key=True, index=True)
     title      = Column(String(200), nullable=False)
     amount     = Column(Float, nullable=False, default=0)
+    paid_amount = Column(Float, default=0.0)  # v2 долгов: поддержка частичных
     category   = Column(String(50), default="other")
     supplier   = Column(String(200), nullable=True)
     is_debt    = Column(Boolean, default=False)
@@ -449,10 +537,28 @@ class Expense(Base):
 # СЧЕТА ПОСТАВЩИКОВ (закупки товаров)
 # ============================================================
 
+class Supplier(Base):
+    """Контрагент-поставщик. Один поставщик — много накладных/счетов.
+
+    Добавлен в v2 долгов. Старые накладные могут иметь supplier_id=None —
+    в таком случае используется строковое поле SupplierInvoice.supplier.
+    """
+    __tablename__ = "suppliers"
+    id         = Column(Integer, primary_key=True, index=True)
+    name       = Column(String(200), nullable=False, index=True)
+    phone      = Column(String(30), nullable=True, index=True)
+    inn        = Column(String(30), nullable=True)
+    note       = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    invoices = relationship("SupplierInvoice", back_populates="supplier_ref")
+
+
 class SupplierInvoice(Base):
     __tablename__ = "supplier_invoices"
     id = Column(Integer, primary_key=True, index=True)
-    supplier = Column(String(200), nullable=True)
+    supplier_id = Column(Integer, ForeignKey("suppliers.id"), nullable=True, index=True)
+    supplier = Column(String(200), nullable=True)  # исторический снапшот имени
     invoice_number = Column(String(100), nullable=True)
     amount = Column(Float, nullable=False, default=0.0)
     paid_amount = Column(Float, default=0.0)
@@ -465,7 +571,35 @@ class SupplierInvoice(Base):
     # Связь с приходами
     receipts = relationship("StockReceipt", back_populates="invoice")
     creator = relationship("User")
+    supplier_ref = relationship("Supplier", back_populates="invoices")
     finance_transactions = relationship("FinanceTransaction", back_populates="supplier_invoice")
+    payments = relationship("SupplierPayment", back_populates="invoice",
+                            cascade="all, delete-orphan",
+                            order_by="SupplierPayment.created_at")
+
+
+class SupplierPayment(Base):
+    """Журнал частичных оплат накладных поставщика.
+
+    Каждая строка = одна хозяйственная операция выдачи денег поставщику
+    в счёт конкретного SupplierInvoice. Суммы агрегируются в
+    SupplierInvoice.paid_amount; FinanceTransaction создаётся параллельно.
+    """
+    __tablename__ = "supplier_payments"
+    id           = Column(Integer, primary_key=True, index=True)
+    supplier_invoice_id = Column(Integer, ForeignKey("supplier_invoices.id", ondelete="CASCADE"),
+                                 nullable=False, index=True)
+    amount       = Column(Float, nullable=False, default=0.0)
+    method       = Column(String(20), default="cash")
+    paid_by_user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    note         = Column(Text, nullable=True)
+    finance_transaction_id = Column(Integer, ForeignKey("finance_transactions.id"),
+                                    nullable=True)
+    created_at   = Column(DateTime(timezone=True), server_default=func.now())
+
+    invoice = relationship("SupplierInvoice", back_populates="payments")
+    paid_by_user = relationship("User", foreign_keys=[paid_by_user_id])
+    finance_transaction = relationship("FinanceTransaction", foreign_keys=[finance_transaction_id])
 
 class COGSEntry(Base):
     """Себестоимость проданных блюд (Cost of Goods Sold)"""

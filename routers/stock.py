@@ -11,8 +11,9 @@ from datetime import date, datetime
 from database import get_db
 from models import (
     StockItem, StockReceipt, FinanceTransaction, Expense,
-    User, SupplierInvoice
+    User, SupplierInvoice, Supplier
 )
+from routers.debts import find_or_create_supplier
 from routers.auth import (
     get_current_user,
     require_manager_or_admin, require_permission,
@@ -88,8 +89,12 @@ def add_receipt(
 
     total_cost = data.quantity * (data.price_per_unit or 0)
 
-    # 1. Создаём счёт поставщика (SupplierInvoice)
+    # 1. Находим/создаём поставщика-контрагента (v2 долгов)
+    sup = find_or_create_supplier(db, data.supplier) if data.supplier else None
+
+    # 2. Создаём счёт поставщика (SupplierInvoice)
     invoice = SupplierInvoice(
+        supplier_id=sup.id if sup else None,
         supplier=data.supplier,
         invoice_number=data.invoice_number,
         amount=total_cost,
@@ -226,7 +231,13 @@ def write_off_stock(
         raise HTTPException(400, "Недостаточно остатка для списания")
 
     stock.quantity -= data.quantity
-    cost = data.quantity * stock.price_per_kg
+    # quantity хранится в stock.unit (г/мл/шт), а price_per_kg — за кг/л.
+    # Нужен перевод, иначе списание граммовых ингредиентов уходит в расход
+    # с суммой, завышенной в 1000 раз.
+    _to_base = {"кг": 1.0, "г": 0.001, "л": 1.0, "мл": 0.001,
+                "шт": 1.0, "порц": 1.0}
+    _factor = _to_base.get((stock.unit or "кг").strip().lower(), 1.0)
+    cost = data.quantity * _factor * (stock.price_per_kg or 0)
 
     expense = Expense(
         title=f"Списание: {stock.name}",

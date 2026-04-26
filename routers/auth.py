@@ -102,6 +102,7 @@ ALL_PERMISSIONS = [
     "expenses",
     "settings",
     "promotions",
+    "analytics",
     *ORDER_PERMISSION_SET,
     *CASHBOX_PERMISSIONS,
     *WAITER_PERMISSIONS,
@@ -140,6 +141,13 @@ DEPENDENCY_MAP = {
     "expenses_view":    [],
     "expenses_create":  ["expenses_view"],
     "expenses_edit":    ["expenses_view"],
+    # Legacy coarse "expenses" — раскрываем до полного набора прав на расходы
+    "expenses":         ["expenses_view", "expenses_create", "expenses_edit"],
+
+    # Legacy coarse "report" — раскрываем до полного набора прав на отчёты
+    "report":           ["reports_day", "reports_staff", "reports_tables",
+                         "reports_expenses", "reports_full", "finance_view",
+                         "orders_view"],
 
     # --- Склад и калькуляция ---
     "stock_view":       [],
@@ -162,11 +170,15 @@ def verify_password(password: str, hashed: str) -> bool:
 
 
 def create_token(user_id: int, role: str) -> tuple[str, datetime]:
+    import uuid
     expires = datetime.utcnow() + timedelta(hours=TOKEN_EXPIRE_HOURS)
     payload = {
         "user_id": user_id,
         "role": role,
-        "exp": expires
+        "exp": expires,
+        # jti делает каждый токен уникальным даже при двух логинах в одну
+        # секунду — иначе идентичный JWT падает на UNIQUE(user_sessions.token).
+        "jti": uuid.uuid4().hex,
     }
     token = jwt.encode(payload, SECRET_KEY, algorithm="HS256")
     return token, expires
@@ -363,6 +375,7 @@ def login(data: LoginRequest, request: Request, db: Session = Depends(get_db)):
         expires_at=expires,
         is_active=True
     )
+    session.last_seen = datetime.utcnow()
     db.add(session)
     db.commit()
 
@@ -376,7 +389,11 @@ def login(data: LoginRequest, request: Request, db: Session = Depends(get_db)):
         role=user.role.value,
         position_id=user.position_id,
         position_name=user.position.name if user.position else None,
-        permissions=sorted(list(get_effective_permissions(user))),   # <-- исправлено
+        # Возвращаем набор, который админ явно выбрал (без авто-расширения
+        # по DEPENDENCY_MAP), чтобы сайдбар фронта показывал ровно то, что
+        # было назначено. Бэкенд сам подхватывает зависимости через
+        # require_effective_permission(...) при проверках на эндпоинтах.
+        permissions=sorted(list(get_user_permissions(user))),
         expires_at=expires.isoformat()
     )
 
@@ -404,10 +421,33 @@ def get_me(user: User = Depends(get_current_user)):
         "role": user.role.value,
         "position_id": user.position_id,
         "position_name": user.position.name if user.position else None,
-        "permissions": sorted(list(get_effective_permissions(user))),
+        "permissions": sorted(list(get_user_permissions(user))),
         "phone": user.phone,
         "avatar_color": user.avatar_color
     }
+
+
+ONLINE_TTL_SECONDS = 90
+"""TTL последнего heartbeat. Если клиент не дал heartbeat в течение 90 секунд,
+   считаем терминал офлайн. Клиент бьёт каждые 30 секунд (см.
+   `flutter_cafeos/lib/core/heartbeat.dart`)."""
+
+
+@router.post("/heartbeat")
+def heartbeat(
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+    db: Session = Depends(get_db)
+):
+    """Обновляет `last_seen` текущей сессии. Вызывается клиентом каждые
+    30 секунд для отображения «реальных» онлайн-терминалов на Дашборде.
+    Не требует прав — токен сам по себе подтверждает аутентификацию."""
+    now = datetime.utcnow()
+    db.query(UserSession).filter(
+        UserSession.token == credentials.credentials,
+        UserSession.is_active == True
+    ).update({"last_seen": now})
+    db.commit()
+    return {"ok": True, "ts": now.isoformat()}
 
 
 @router.get("/active-sessions")
@@ -415,11 +455,19 @@ def active_sessions(
     user: User = Depends(require_permission("staff")),
     db: Session = Depends(get_db)
 ):
-    """Активные сессии (кто сейчас в системе) — для менеджера/администратора"""
+    """Активные сессии (кто сейчас в системе) — для менеджера/администратора.
+
+    Online = is_active && не истёк JWT && last_seen в пределах
+    [now - ONLINE_TTL_SECONDS]. Сессии без heartbeat считаются офлайн —
+    это закрывает баг «9 онлайн, по факту 1».
+    """
     now = datetime.utcnow()
+    cutoff = now - timedelta(seconds=ONLINE_TTL_SECONDS)
     sessions = db.query(UserSession).filter(
         UserSession.is_active == True,
-        UserSession.expires_at > now
+        UserSession.expires_at > now,
+        UserSession.last_seen.isnot(None),
+        UserSession.last_seen >= cutoff,
     ).all()
 
     result = []
@@ -432,7 +480,8 @@ def active_sessions(
                 "role": u.role.value,
                 "client_id": s.client_id,
                 "ip": s.ip_address,
-                "since": s.created_at.isoformat() if s.created_at else None
+                "since": s.created_at.isoformat() if s.created_at else None,
+                "last_seen": s.last_seen.isoformat() if s.last_seen else None,
             })
 
     return {"sessions": result}

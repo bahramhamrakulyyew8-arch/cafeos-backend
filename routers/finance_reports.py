@@ -14,7 +14,7 @@ from models import (
     Order, OrderStatus, PaymentMethod, Expense, FinanceTransaction,
     COGSEntry, CashBalance, Debt, SupplierInvoice, User, OrderItem
 )
-from routers.auth import get_current_user, require_manager_or_admin
+from routers.auth import get_current_user, require_manager_or_admin, require_permission
 
 router = APIRouter()
 
@@ -63,8 +63,10 @@ def recalculate_cash_balances(db: Session, from_date: str):
         day_transactions = db.query(FinanceTransaction).filter(
             func.date(FinanceTransaction.created_at) == day
         ).all()
-        day_income = sum(t.amount for t in day_transactions if t.type == "income")
-        day_expense = sum(t.amount for t in day_transactions if t.type == "expense")
+        # service_fee — внутреннее начисление официанту, не реальное движение
+        # денег: заказ уже учтён в order_income.
+        day_income = sum(t.amount for t in day_transactions if t.type == "income" and t.category != "service_fee")
+        day_expense = sum(t.amount for t in day_transactions if t.type == "expense" and t.category != "service_fee")
         day_net = day_income - day_expense
         running += day_net
         balance = get_or_create_cash_balance(db, day, running - day_net)
@@ -144,7 +146,7 @@ def get_pnl_report(
     date_from: str,
     date_to: str,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user)
+    user: User = Depends(require_permission("finance"))
 ):
     """
     Отчёт о прибылях и убытках (P&L) по стандартам бухучёта.
@@ -155,16 +157,28 @@ def get_pnl_report(
     ОПЕРАЦИОННЫЕ РАСХОДЫ (OPEX) = зарплаты + аренда + коммуналка + прочее
     ЧИСТАЯ ПРИБЫЛЬ = Валовая прибыль - OPEX
     """
-    # 1. ВЫРУЧКА — оплаченные заказы с учётом скидок
+    # 1. ВЫРУЧКА — оплаченные заказы с учётом скидок.
+    # ВАЖНО: бесплатные заказы (status=free) НЕ являются выручкой —
+    # это угощения/комплименты, по ним не было оплаты, и их нельзя
+    # включать в gross_revenue/налоговую базу. Они учитываются
+    # отдельной строкой `freebies` для контроля.
     paid_orders = db.query(Order).filter(
         Order.day_date >= date_from,
         Order.day_date <= date_to,
-        Order.status.in_([OrderStatus.paid, OrderStatus.free])
+        Order.status == OrderStatus.paid
     ).all()
-    
+
     gross_revenue = sum(o.total_amount for o in paid_orders)
     total_discounts = sum(o.discount_amount or 0 for o in paid_orders)
     revenue = gross_revenue - total_discounts
+
+    free_orders = db.query(Order).filter(
+        Order.day_date >= date_from,
+        Order.day_date <= date_to,
+        Order.status == OrderStatus.free
+    ).all()
+    freebies_amount = sum((o.total_amount - (o.discount_amount or 0)) for o in free_orders)
+    freebies_count = len(free_orders)
 
     # Долги клиентов (дебиторка — тоже выручка, но не наличные)
     debt_orders = db.query(Order).filter(
@@ -192,10 +206,12 @@ def get_pnl_report(
     ).all()
     opex_expenses = sum(e.amount for e in expenses)
 
-    # Зарплатные расходы из FinanceTransaction
+    # Зарплатные расходы из FinanceTransaction. Используем func.date вместо
+    # func.cast(... Date) — первое корректно работает и в PostgreSQL, и в SQLite
+    # (последнее нужно для локальных тестов и для маленьких инсталляций).
     salary_transactions = db.query(FinanceTransaction).filter(
-        func.cast(FinanceTransaction.created_at, Date) >= date_from,
-        func.cast(FinanceTransaction.created_at, Date) <= date_to,
+        func.date(FinanceTransaction.created_at) >= date_from,
+        func.date(FinanceTransaction.created_at) <= date_to,
         FinanceTransaction.type == "expense",
         FinanceTransaction.category.in_(["salary", "advance", "bonus"])
     ).all()
@@ -203,8 +219,8 @@ def get_pnl_report(
 
     # Оплаты поставщикам из FinanceTransaction
     supplier_transactions = db.query(FinanceTransaction).filter(
-        func.cast(FinanceTransaction.created_at, Date) >= date_from,
-        func.cast(FinanceTransaction.created_at, Date) <= date_to,
+        func.date(FinanceTransaction.created_at) >= date_from,
+        func.date(FinanceTransaction.created_at) <= date_to,
         FinanceTransaction.type == "expense",
         FinanceTransaction.category == "supplier_payment"
     ).all()
@@ -223,10 +239,18 @@ def get_pnl_report(
     ).all()
     owner_draw = sum(w.amount for w in withdrawals)
 
-    # По способам оплаты
-    cash_revenue = sum(o.total_amount for o in paid_orders if o.payment_method == PaymentMethod.cash)
-    card_revenue = sum(o.total_amount for o in paid_orders if o.payment_method == PaymentMethod.card)
-    transfer_revenue = sum(o.total_amount for o in paid_orders if o.payment_method == PaymentMethod.transfer)
+    # По способам оплаты — после скидки. paid_orders отфильтрованы по
+    # status=paid (free НЕ учитываются здесь). Заказы, ещё не погашенные
+    # из долга, сюда не попадают (status=debt); после полного погашения
+    # они станут paid, но payment_method останется debt, поэтому
+    # cash/card/transfer «задним числом» не двигается. Долги отражаются
+    # отдельно через DebtPayment.method (см. /report/dashboard).
+    cash_revenue = sum((o.total_amount - (o.discount_amount or 0))
+                       for o in paid_orders if o.payment_method == PaymentMethod.cash)
+    card_revenue = sum((o.total_amount - (o.discount_amount or 0))
+                       for o in paid_orders if o.payment_method == PaymentMethod.card)
+    transfer_revenue = sum((o.total_amount - (o.discount_amount or 0))
+                           for o in paid_orders if o.payment_method == PaymentMethod.transfer)
 
     return {
         "period": {"from": date_from, "to": date_to},
@@ -236,6 +260,9 @@ def get_pnl_report(
         "revenue": round(revenue, 2),
         "debt_revenue": round(debt_revenue, 2),
         "total_revenue": round(revenue + debt_revenue, 2),
+        # Бесплатные заказы — отдельной строкой, не в выручке
+        "freebies": round(freebies_amount, 2),
+        "freebies_count": freebies_count,
         # Себестоимость
         "cogs": round(cogs, 2),
         "gross_profit": round(gross_profit, 2),
@@ -258,7 +285,7 @@ def get_cashflow_report(
     date_from: str,
     date_to: str,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user)
+    user: User = Depends(require_permission("finance"))
 ):
     start_balance = get_or_create_cash_balance(db, date_from).opening_balance
 
@@ -274,14 +301,23 @@ def get_cashflow_report(
         FinanceTransaction.created_at <= f"{date_to} 23:59:59"
     ).order_by(FinanceTransaction.created_at).all()
 
-    income = sum(t.amount for t in transactions if t.type == "income")
-    expense = sum(t.amount for t in transactions if t.type == "expense")
+    # «Сервисный сбор» — это начисление официанту, а не приход денег в
+    # кассу. Кэш-флоу не должен задваиваться: касса уже получила всю
+    # сумму заказа в категории `order_income`, а 10% от неё лишь
+    # учитываются на счёте сотрудника как обязательство кафе. Поэтому
+    # из cash-flow исключаем все FT с категорией `service_fee`.
+    def _is_real_cashflow(t):
+        return t.category != "service_fee"
+    real_tx = [t for t in transactions if _is_real_cashflow(t)]
+
+    income = sum(t.amount for t in real_tx if t.type == "income")
+    expense = sum(t.amount for t in real_tx if t.type == "expense")
     net_cashflow = income - expense
     end_balance = start_balance + net_cashflow
 
     income_by_cat = {}
     expense_by_cat = {}
-    for t in transactions:
+    for t in real_tx:
         if t.type == "income":
             income_by_cat[t.category] = income_by_cat.get(t.category, 0.0) + t.amount
         else:
@@ -320,7 +356,7 @@ def get_cashflow_report(
 def recalculate_balances(
     from_date: str = None,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user)
+    user: User = Depends(require_permission("finance"))
 ):
     start = from_date or date.today().isoformat()
     recalculate_cash_balances(db, start)
@@ -330,7 +366,7 @@ def recalculate_balances(
 def set_opening_balance(
     data: SetOpeningBalance,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user)
+    user: User = Depends(require_permission("finance"))
 ):
     balance = get_or_create_cash_balance(db, data.day, data.amount)
     recalculate_cash_balances(db, data.day)

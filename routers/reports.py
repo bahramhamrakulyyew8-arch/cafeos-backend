@@ -89,9 +89,16 @@ def get_employees_summary(
         tables_served = len(set(o.table_id for o in emp_orders if o.table_id))
         revenue = sum(o.total_amount - (o.discount_amount or 0) for o in emp_orders if o.status == OrderStatus.paid)
 
-        earned = salary_data["base_salary"] + salary_data["bonus"] - salary_data["penalty"]
-        advance = salary_data["advance"]
-        paid = salary_data["paid"]
+        # `calculate_salary` возвращает уже посчитанный total_earned
+        # (фикс + бонусы по продажам/сервису). Учитываем ручные
+        # премии/штрафы из FT отдельно.
+        earned = (
+            salary_data.get("total_earned", salary_data.get("base_salary", 0))
+            + salary_data.get("bonus_manual", 0)
+            - salary_data.get("penalty", 0)
+        )
+        advance = salary_data.get("advance", 0)
+        paid = salary_data.get("paid", 0)
         balance = earned - advance - paid
 
         result.append({
