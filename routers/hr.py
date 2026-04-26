@@ -3,7 +3,7 @@ CaféOS — Кадры и финансы (Должности, Сотрудник
 """
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing import Optional, List
 from datetime import date, datetime, time
 from models import Settings, Order, OrderStatus
@@ -138,12 +138,35 @@ class AttendanceUpdate(BaseModel):
     status: Optional[str] = None
     note: Optional[str] = None
 
+_ALLOWED_FT_TYPES = {"income", "expense"}
+_ALLOWED_FT_CATEGORIES = {
+    # Расходы
+    "expense", "product", "advance", "salary", "bonus", "penalty",
+    "supplier_payment", "debt_payment", "owner_withdrawal",
+    # Доходы
+    "order_income", "debt_repayment", "service_fee", "manual_income",
+}
+
 class FinanceTransactionCreate(BaseModel):
     type: str
     category: str
     employee_id: Optional[int] = None
-    amount: float
+    amount: float = Field(gt=0)
     comment: Optional[str] = None
+
+    @field_validator("type")
+    @classmethod
+    def _v_type(cls, v: str) -> str:
+        if v not in _ALLOWED_FT_TYPES:
+            raise ValueError(f"type должен быть одним из {_ALLOWED_FT_TYPES}")
+        return v
+
+    @field_validator("category")
+    @classmethod
+    def _v_cat(cls, v: str) -> str:
+        if v not in _ALLOWED_FT_CATEGORIES:
+            raise ValueError(f"category должен быть одним из {_ALLOWED_FT_CATEGORIES}")
+        return v
 
 class FinanceTransactionOut(BaseModel):
     id: int
@@ -162,6 +185,9 @@ class AdvanceRequest(BaseModel):
 class PaySalaryRequest(BaseModel):
     amount: float
     comment: Optional[str] = "Заработная плата"
+    period_from: Optional[date] = None
+    period_to: Optional[date] = None
+    allow_partial: bool = True
 
 class BonusPenaltyRequest(BaseModel):
     amount: float
@@ -350,7 +376,7 @@ def get_employees_summary(
     date_from: date = Query(...),
     date_to: date = Query(...),
     db: Session = Depends(get_db),
-    user: UserModel = Depends(get_current_user)
+    user: UserModel = Depends(require_permission("staff"))
 ):
     employees = db.query(User).filter(User.is_active == True).order_by(User.full_name).all()
     result = []
@@ -362,10 +388,13 @@ def get_employees_summary(
         position_name = emp.position.name if emp.position else None
         base_salary = salary_data.get("base_salary", 0.0)
         bonus = salary_data.get("bonus_total", 0.0)
+        bonus_manual = salary_data.get("bonus_manual", 0.0)
         penalty = salary_data.get("penalty", 0.0)
         paid = salary_data.get("paid", 0.0)
         balance = salary_data.get("balance", 0.0)
-        earned = base_salary + bonus - penalty
+        # Заработано = фикс + проценты с продаж/сервиса + ручные бонусы − штрафы.
+        # Без этого `bonus_manual` не отображался у бухгалтерии.
+        earned = base_salary + bonus + bonus_manual - penalty
         result.append({
             "id": emp.id,
             "full_name": emp.full_name,
@@ -381,7 +410,7 @@ def get_employees_summary(
 @router.get("/employees", response_model=List[EmployeeOut])
 def list_employees(
     db: Session = Depends(get_db),
-    user: UserModel = Depends(get_current_user)
+    user: UserModel = Depends(require_permission("staff"))
 ):
     employees = db.query(User).order_by(User.full_name).all()
     return [_emp_to_dict(emp) for emp in employees]
@@ -391,7 +420,7 @@ def list_employees(
 def get_employee(
     emp_id: int,
     db: Session = Depends(get_db),
-    user: UserModel = Depends(get_current_user)
+    user: UserModel = Depends(require_permission("staff"))
 ):
     emp = db.query(User).filter(User.id == emp_id).first()
     if not emp:
@@ -405,7 +434,7 @@ def get_employee_dashboard(
     date_from: date = Query(...),
     date_to: date = Query(...),
     db: Session = Depends(get_db),
-    user: UserModel = Depends(get_current_user)
+    user: UserModel = Depends(require_permission("staff"))
 ):
     emp = db.query(User).filter(User.id == emp_id).first()
     if not emp:
@@ -441,11 +470,16 @@ def get_employee_dashboard(
     except ValueError as e:
         raise HTTPException(400, str(e))
 
-    earned = salary_data["base_salary"] + salary_data["bonus_total"] - salary_data["penalty"]
+    earned = (
+        salary_data["base_salary"]
+        + salary_data["bonus_total"]
+        + salary_data.get("bonus_manual", 0)
+        - salary_data["penalty"]
+    )
     finance = {
         "earned": round(earned, 2),
         "advance": round(salary_data["advance"], 2),
-        "bonus": round(salary_data["bonus_total"], 2),
+        "bonus": round(salary_data["bonus_total"] + salary_data.get("bonus_manual", 0), 2),
         "penalty": round(salary_data["penalty"], 2),
         "paid": round(salary_data["paid"], 2),
         "balance": round(salary_data["balance"], 2)
@@ -552,7 +586,7 @@ def list_attendance(
     date_from: Optional[date] = Query(None),
     date_to: Optional[date] = Query(None),
     db: Session = Depends(get_db),
-    user: UserModel = Depends(get_current_user)
+    user: UserModel = Depends(require_permission("staff"))
 ):
     q = db.query(Attendance)
     if employee_id:
@@ -570,7 +604,7 @@ def get_employee_attendance(
     date_from: date = Query(...),
     date_to: date = Query(...),
     db: Session = Depends(get_db),
-    user: UserModel = Depends(get_current_user)
+    user: UserModel = Depends(require_permission("staff"))
 ):
     emp = db.query(User).filter(User.id == emp_id).first()
     if not emp:
@@ -613,9 +647,17 @@ def update_attendance(
 def create_finance_transaction(
     data: FinanceTransactionCreate,
     db: Session = Depends(get_db),
-    user: UserModel = Depends(require_permission("staff"))
+    user: UserModel = Depends(require_permission("finance"))
 ):
-    trans = FinanceTransaction(**data.model_dump())
+    """Создаёт ручную FinanceTransaction. Доступ — только право
+    `finance` (а не `staff`). category и type строго валидируются.
+    Поля created_at/order_id/debt_id/etc. задать через этот эндпоинт
+    нельзя — только через бизнес-операции (оплата заказа, погашение
+    долга и т.п.).
+    """
+    payload = data.model_dump()
+    # type/category уже провалидированы Pydantic — допустимое подмножество.
+    trans = FinanceTransaction(**payload)
     db.add(trans)
     db.commit()
     db.refresh(trans)
@@ -628,9 +670,14 @@ def list_finance_transactions(
     date_from: Optional[date] = Query(None),
     date_to: Optional[date] = Query(None),
     category: Optional[str] = Query(None),
+    limit: int = Query(500, ge=1, le=5000),
+    offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
-    user: UserModel = Depends(get_current_user)
+    user: UserModel = Depends(require_permission("finance"))
 ):
+    """Список финтранзакций. Доступ — право `finance`. По умолчанию
+    отдаёт не больше 500 записей; используйте limit/offset для
+    постраничной выборки."""
     q = db.query(FinanceTransaction)
     if employee_id:
         q = q.filter(FinanceTransaction.employee_id == employee_id)
@@ -640,7 +687,7 @@ def list_finance_transactions(
         q = q.filter(FinanceTransaction.created_at <= datetime.combine(date_to, time.max))
     if category:
         q = q.filter(FinanceTransaction.category == category)
-    return q.order_by(FinanceTransaction.created_at.desc()).all()
+    return q.order_by(FinanceTransaction.created_at.desc()).offset(offset).limit(limit).all()
 
 
 @router.get("/employees/{emp_id}/salary")
@@ -649,7 +696,7 @@ def get_employee_salary(
     date_from: date = Query(...),
     date_to: date = Query(...),
     db: Session = Depends(get_db),
-    user: UserModel = Depends(get_current_user)
+    user: UserModel = Depends(require_permission("staff"))
 ):
     emp = db.query(User).filter(User.id == emp_id).first()
     if not emp:
@@ -696,17 +743,96 @@ def pay_salary(
     emp = db.query(User).filter(User.id == emp_id).first()
     if not emp:
         raise HTTPException(404, "Сотрудник не найден")
-    tx = FinanceTransaction(
-        type="expense",
-        category="salary",
-        employee_id=emp_id,
-        amount=data.amount,
-        comment=data.comment or "Заработная плата"
-    )
-    db.add(tx)
+
+    if data.amount <= 0:
+        raise HTTPException(400, "Сумма выплаты должна быть положительной")
+
+    # Рассчитываем баланс сотрудника за указанный период (или за текущий месяц)
+    today = date.today()
+    period_from = data.period_from or today.replace(day=1)
+    period_to = data.period_to or today
+
+    try:
+        calc = calculate_salary(db, emp_id, period_from, period_to)
+        balance = calc.get("balance", 0.0)
+        advance = calc.get("advance", 0.0)
+        earned = calc.get("total_earned", 0.0)
+    except Exception as e:
+        calc = None
+        balance = 0.0
+        advance = 0.0
+        earned = 0.0
+
+    warnings = []
+    note = ""
+
+    # Если сумма выплаты больше баланса — это либо перевыплата, либо
+    # частичная выплата после авансов, которая уменьшает долг сотрудника.
+    if calc is not None and data.amount > balance + 0.01:
+        overage = round(data.amount - balance, 2)
+        if balance < 0:
+            warnings.append(
+                f"Сотрудник имел задолженность {abs(balance):.0f} m (аванс превышал заработанное). "
+                f"Выплата {data.amount:.0f} m уменьшает долг; остаток долга: {max(0, abs(balance) - data.amount):.0f} m"
+            )
+        else:
+            warnings.append(
+                f"Выплата превышает расчётный баланс на {overage:.0f} m. "
+                f"Записано как аванс в счёт будущих периодов."
+            )
+        if not data.allow_partial and data.amount > balance + 0.01:
+            raise HTTPException(
+                400,
+                f"Выплата {data.amount:.0f} m превышает баланс {balance:.0f} m. "
+                "Используйте allow_partial=true для частичной/авансовой выплаты."
+            )
+        note = "; ".join(warnings)
+
+    # Сумма, которая идёт в зарплату (в пределах заработанного)
+    salary_part = min(data.amount, max(0.0, balance))
+    advance_part = round(data.amount - salary_part, 2)
+
+    created = []
+    if salary_part > 0.01:
+        tx_salary = FinanceTransaction(
+            type="expense",
+            category="salary",
+            employee_id=emp_id,
+            amount=salary_part,
+            comment=(data.comment or "Заработная плата") + (
+                f" (за {period_from.isoformat()} — {period_to.isoformat()})"
+            )
+        )
+        db.add(tx_salary)
+        created.append(tx_salary)
+
+    if advance_part > 0.01:
+        tx_adv = FinanceTransaction(
+            type="expense",
+            category="advance",
+            employee_id=emp_id,
+            amount=advance_part,
+            comment="Частичная выплата / аванс в счёт следующего периода"
+        )
+        db.add(tx_adv)
+        created.append(tx_adv)
+
     db.commit()
-    db.refresh(tx)
-    return {"success": True, "transaction_id": tx.id}
+    for t in created:
+        db.refresh(t)
+
+    return {
+        "success": True,
+        "transaction_ids": [t.id for t in created],
+        "salary_paid": round(salary_part, 2),
+        "advance_recorded": advance_part,
+        "balance_before": round(balance, 2),
+        "balance_after": round(balance - data.amount, 2),
+        "advance_total": round(advance, 2),
+        "earned": round(earned, 2),
+        "warnings": warnings,
+        "note": note,
+    }
 
 
 @router.post("/employees/{emp_id}/bonus")
@@ -757,15 +883,29 @@ def give_penalty(
 @router.get("/employees/{emp_id}/daily_report")
 def get_employee_daily_report(
     emp_id: int,
-    date_from: date = Query(...),
-    date_to: date = Query(...),
+    date_from: Optional[date] = Query(None),
+    date_to: Optional[date] = Query(None),
+    day: Optional[date] = Query(None, description="Алиас одного дня (date_from=date_to=day)"),
     db: Session = Depends(get_db),
-    user: UserModel = Depends(get_current_user)
+    user: UserModel = Depends(require_permission("staff"))
 ):
-    """Ежедневный отчёт по официанту: столы, выручка, начисленные проценты"""
+    """Ежедневный отчёт по официанту: столы, выручка, начисленные проценты.
+
+    Можно вызывать как ?day=YYYY-MM-DD (один день) или ?date_from=&date_to= (диапазон).
+    """
     emp = db.query(User).filter(User.id == emp_id).first()
     if not emp:
         raise HTTPException(404, "Сотрудник не найден")
+
+    # Резолвим параметры: day → date_from=date_to=day, иначе требуем оба
+    if day is not None:
+        date_from = date_from or day
+        date_to = date_to or day
+    if date_from is None or date_to is None:
+        raise HTTPException(
+            422,
+            "Укажите ?day=YYYY-MM-DD или ?date_from=&date_to="
+        )
 
     # Получаем все оплаченные заказы сотрудника за период
     orders = db.query(Order).filter(
@@ -835,3 +975,31 @@ def get_setting(key: str, db: Session = Depends(get_db)):
     if not setting:
         raise HTTPException(404, f"Настройка '{key}' не найдена")
     return {"key": key, "value": setting.value}
+
+
+class _SettingIn(BaseModel):
+    value: str
+
+
+@router.put("/settings/{key}")
+def set_setting(
+    key: str,
+    data: _SettingIn,
+    db: Session = Depends(get_db),
+    user: UserModel = Depends(require_permission("settings"))
+):
+    setting = db.query(Settings).filter(Settings.key == key).first()
+    if not setting:
+        setting = Settings(key=key, value=data.value)
+        db.add(setting)
+    else:
+        setting.value = data.value
+    db.commit()
+    return {"success": True, "key": key, "value": data.value}
+
+
+@router.get("/settings")
+def list_settings(db: Session = Depends(get_db),
+                  user: UserModel = Depends(get_current_user)):
+    items = db.query(Settings).all()
+    return {"settings": [{"key": s.key, "value": s.value} for s in items]}

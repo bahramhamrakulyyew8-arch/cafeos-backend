@@ -24,10 +24,13 @@ class TableCreate(BaseModel):
     number: int
     name: Optional[str] = None
     capacity: int = 4
+    hall_id: Optional[int] = None
 
 
 class TableReserve(BaseModel):
     reserved_for: str
+    reserved_phone: Optional[str] = None
+    # ISO-8601 datetime string — планируемое время прихода.
     reserved_at: Optional[str] = None
 
 
@@ -51,8 +54,12 @@ def get_tables(
             "status": t.status.value,
             "hall_id": t.hall_id,
             "hall_name": t.hall.name if t.hall else "Зал",
-            "zone_type": t.hall.description if t.hall else None,
+            "zone_type": (
+                getattr(t.hall, "zone_type", None) or "hall"
+                if t.hall else "hall"
+            ),
             "reserved_for": t.reserved_for,
+            "reserved_phone": getattr(t, "reserved_phone", None),
             "reserved_at": t.reserved_at,
             "active_order_id": active_order.id if active_order else None,
             "active_order_total": active_order.total_amount if active_order else None,
@@ -67,13 +74,28 @@ def create_table(
     db: Session = Depends(get_db),
     user: User = Depends(require_permission("settings"))
 ):
-    if db.query(Table).filter(Table.number == data.number).first():
-        raise HTTPException(400, f"Стол #{data.number} уже существует")
-    table = Table(number=data.number, name=data.name, capacity=data.capacity)
+    # Уникальность номера стола — в пределах зала (а не глобально),
+    # чтобы в разных залах могли существовать «Стол №1».
+    q = db.query(Table).filter(
+        Table.number == data.number,
+        Table.is_active == True,
+    )
+    if data.hall_id is not None:
+        q = q.filter(Table.hall_id == data.hall_id)
+    else:
+        q = q.filter(Table.hall_id.is_(None))
+    if q.first():
+        raise HTTPException(400, f"Стол #{data.number} в этом зале уже существует")
+    table = Table(
+        number=data.number,
+        name=data.name,
+        capacity=data.capacity,
+        hall_id=data.hall_id,
+    )
     db.add(table)
     db.commit()
     db.refresh(table)
-    return {"id": table.id, "number": table.number}
+    return {"id": table.id, "number": table.number, "hall_id": table.hall_id}
 
 
 @router.patch("/{table_id}/reserve")
@@ -89,13 +111,25 @@ async def reserve_table(
         raise HTTPException(404, "Стол не найден")
     table.status = TableStatus.reserved
     table.reserved_for = data.reserved_for
+    if hasattr(table, "reserved_phone"):
+        table.reserved_phone = (data.reserved_phone or None)
+    if data.reserved_at:
+        from datetime import datetime
+        try:
+            table.reserved_at = datetime.fromisoformat(
+                data.reserved_at.replace("Z", "+00:00")
+            )
+        except ValueError:
+            table.reserved_at = None
+    else:
+        table.reserved_at = None
     db.commit()
     ws = request.app.state.ws_manager
     await ws.broadcast({
         "event": "table_status_changed",
         "table_id": table_id,
         "status": "reserved",
-        "reserved_for": data.reserved_for
+        "reserved_for": data.reserved_for,
     })
     return {"success": True}
 
@@ -112,6 +146,9 @@ async def free_table(
         raise HTTPException(404, "Стол не найден")
     table.status = TableStatus.empty
     table.reserved_for = None
+    if hasattr(table, "reserved_phone"):
+        table.reserved_phone = None
+    table.reserved_at = None
     db.commit()
     ws = request.app.state.ws_manager
     await ws.broadcast({

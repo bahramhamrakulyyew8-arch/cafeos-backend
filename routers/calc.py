@@ -30,6 +30,25 @@ class RecipeCreate(BaseModel):
     ingredients: List[RecipeIngredientIn] = []
 
 
+_GRAMS = {"г", "g"}
+_KG = {"кг", "kg"}
+_ML = {"мл", "ml"}
+_LITERS = {"л", "l"}
+_PIECES = {"шт", "pc", "pcs", "порц", "порция"}
+
+
+def _unit_family(unit: str | None) -> str:
+    """Семейство единиц: weight/volume/piece. None — неизвестно."""
+    u = (unit or "").strip().lower()
+    if u in _GRAMS or u in _KG:
+        return "weight"
+    if u in _ML or u in _LITERS:
+        return "volume"
+    if u in _PIECES:
+        return "piece"
+    return "unknown"
+
+
 def calc_ingredient_cost(quantity: float, recipe_unit: str, stock_unit: str, price_per_unit: float) -> float:
     """
     Рассчитывает стоимость ингредиента с учётом единиц рецепта и склада.
@@ -139,6 +158,33 @@ def save_recipe(
     menu_item = db.query(MenuItem).filter(MenuItem.id == item_id).first()
     if not menu_item:
         raise HTTPException(404, "Блюдо не найдено")
+
+    # Валидация совместимости единиц (см. UX-фикс #5):
+    # если у ингредиента рецепта единица "г", а на складе "шт" — списание
+    # пойдёт в пустоту. Раньше сохранение проходило молча, теперь — 400.
+    # Если клиент не прислал unit для ингредиента — заимствуем из склада,
+    # это как раз корректное поведение (без молчаливого «г»-дефолта в orders.py).
+    bad_units: list[str] = []
+    for ing_data in data.ingredients:
+        stock = db.query(StockItem).filter(StockItem.id == ing_data.stock_item_id).first()
+        if not stock:
+            raise HTTPException(400, f"Ингредиент со склада id={ing_data.stock_item_id} не найден")
+        if not (ing_data.unit and ing_data.unit.strip()):
+            ing_data.unit = stock.unit
+            continue
+        rfam = _unit_family(ing_data.unit)
+        sfam = _unit_family(stock.unit)
+        # unknown с любой стороны не блокируем — редкие пользовательские единицы
+        if rfam != "unknown" and sfam != "unknown" and rfam != sfam:
+            bad_units.append(
+                f"«{stock.name}»: рецепт «{ing_data.unit}», на складе «{stock.unit}»"
+            )
+    if bad_units:
+        raise HTTPException(
+            400,
+            "Несовместимые единицы у ингредиентов: " + "; ".join(bad_units)
+            + ". Приведите единицы рецепта к единицам склада или измените единицу склада."
+        )
 
     existing = db.query(Recipe).filter(Recipe.menu_item_id == item_id).first()
     if existing:

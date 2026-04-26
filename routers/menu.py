@@ -29,6 +29,11 @@ class MenuItemCreate(BaseModel):
     price: float
     emoji: str = "🍽️"
     sort_order: int = 0
+    composition: Optional[str] = None  # ручной состав, если калькуляция не ведётся
+
+
+class CompositionUpdate(BaseModel):
+    composition: Optional[str] = None
 
 
 def item_to_dict(item: MenuItem) -> dict:
@@ -42,7 +47,8 @@ def item_to_dict(item: MenuItem) -> dict:
         "emoji": item.emoji,
         "is_available": item.is_available,
         "image_url": f"/uploads/{item.image_path}" if item.image_path else None,
-        "sort_order": item.sort_order
+        "sort_order": item.sort_order,
+        "composition": item.composition,
     }
 
 
@@ -140,6 +146,70 @@ def delete_menu_item(
     item.is_available = False
     db.commit()
     return {"success": True}
+
+
+# ── Состав блюда (без граммовок) ────────────────────────────────────
+#
+# Источник состава: если у блюда заведена калькуляция (Recipe), берём
+# названия ингредиентов из неё. Иначе показываем поле `composition`,
+# которое можно ввести вручную через PUT /menu/{id}/composition.
+# Эндпоинт доступен любому залогиненному пользователю — нужен в
+# форме нового заказа, у которого может не быть прав на меню/калькуляцию.
+@router.get("/{item_id}/composition")
+def get_composition(
+    item_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    item = db.query(MenuItem).filter(MenuItem.id == item_id).first()
+    if not item:
+        raise HTTPException(404, "Блюдо не найдено")
+
+    recipe = db.query(Recipe).filter(Recipe.menu_item_id == item_id).first()
+    if recipe and recipe.ingredients:
+        names = []
+        for ing in recipe.ingredients:
+            stock = db.query(StockItem).filter(StockItem.id == ing.stock_item_id).first()
+            if stock and stock.name:
+                names.append(stock.name)
+        if names:
+            return {
+                "source": "recipe",
+                "ingredients": names,
+                "text": ", ".join(names),
+            }
+
+    text_value = (item.composition or "").strip()
+    if text_value:
+        # Дробим по строкам/запятым/`;` для красивого списка во Flutter.
+        parts = []
+        for chunk in text_value.replace(";", "\n").splitlines():
+            for piece in chunk.split(","):
+                p = piece.strip()
+                if p:
+                    parts.append(p)
+        return {
+            "source": "manual",
+            "ingredients": parts,
+            "text": text_value,
+        }
+
+    return {"source": "empty", "ingredients": [], "text": ""}
+
+
+@router.put("/{item_id}/composition")
+def set_composition(
+    item_id: int,
+    data: CompositionUpdate,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permission("menu")),
+):
+    item = db.query(MenuItem).filter(MenuItem.id == item_id).first()
+    if not item:
+        raise HTTPException(404, "Блюдо не найдено")
+    item.composition = (data.composition or "").strip() or None
+    db.commit()
+    return {"composition": item.composition}
 
 
 # ── Рецепт / Калькуляция ─────────────────────────────────────────

@@ -1,17 +1,28 @@
 """CaféOS — Роутер отчётов и кассовых смен"""
-from fastapi import APIRouter, Depends, HTTPException
+import logging
+import traceback
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+
+_log = logging.getLogger("cafeos.backup")
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import func
 from datetime import date, datetime
 from database import get_db
 from models import (
     Order, OrderStatus, OrderType, PaymentMethod, OrderItem, MenuItem,
-    User, Debt, Expense, CashShift, Table, TableStatus, Hall, SupplierInvoice, UserRole
+    User, Debt, DebtPayment, Expense, CashShift, Table, TableStatus, Hall,
+    SupplierInvoice, UserRole
 )
-from routers.auth import get_current_user, require_manager_or_admin, require_permission
+from routers.auth import (
+    get_current_user, require_manager_or_admin, require_permission,
+    require_effective_permission,
+)
 from models import User as UserModel
-from pydantic import BaseModel
-from typing import Optional
+from pydantic import BaseModel, Field
+from typing import List, Optional
+
+from services import backup_service
 
 router = APIRouter()
 
@@ -106,7 +117,7 @@ def cashbox_close(
 @router.get("/dashboard")
 def get_dashboard_data(
     db: Session = Depends(get_db),
-    user: UserModel = Depends(get_current_user)
+    user: UserModel = Depends(require_effective_permission("dashboard"))
 ):
     """Все данные для дашборда за 1 запрос (оптимизация — вместо 6 отдельных)"""
     today = date.today().isoformat()
@@ -135,9 +146,34 @@ def get_dashboard_data(
     paid_orders = [o for o in orders if o.status == OrderStatus.paid]
     avg_check = (revenue / len(paid_orders)) if paid_orders else 0
 
-    cash = sum(o.total_amount for o in orders if o.payment_method == PaymentMethod.cash)
-    card = sum(o.total_amount for o in orders if o.payment_method == PaymentMethod.card)
-    transfer = sum(o.total_amount for o in orders if o.payment_method == PaymentMethod.transfer)
+    # Суммы по способам оплаты — это «касса за день» по cash-basis:
+    # 1) обычные оплаты заказа (status=paid, payment_method != debt) —
+    #    сумма чека за вычетом скидки;
+    # 2) погашения долгов (DebtPayment.method, по фактической дате
+    #    платежа) — реальные деньги, полученные сегодня, даже если
+    #    заказ выписан в долг ранее.
+    # ВАЖНО: cash+card+transfer != total_revenue в общем случае —
+    # выручка считается по начислению (день создания заказа),
+    # а денежные потоки — по факту прихода. Это нормально и
+    # соответствует разделению accrual/cash basis в бухучёте.
+    cash = sum((o.total_amount - (o.discount_amount or 0))
+               for o in orders if o.status == OrderStatus.paid and o.payment_method == PaymentMethod.cash)
+    card = sum((o.total_amount - (o.discount_amount or 0))
+               for o in orders if o.status == OrderStatus.paid and o.payment_method == PaymentMethod.card)
+    transfer = sum((o.total_amount - (o.discount_amount or 0))
+                   for o in orders if o.status == OrderStatus.paid and o.payment_method == PaymentMethod.transfer)
+
+    # Платежи по долгам за сегодня (по фактической дате платежа, а не дате
+    # выписки долга). Работают как самостоятельный кассовый поток.
+    today_debt_payments = db.query(DebtPayment).filter(
+        func.date(DebtPayment.created_at) == today
+    ).all()
+    debt_cash = sum(p.amount for p in today_debt_payments if (p.method or "cash") == "cash")
+    debt_card = sum(p.amount for p in today_debt_payments if p.method == "card")
+    debt_transfer = sum(p.amount for p in today_debt_payments if p.method == "transfer")
+    cash += debt_cash
+    card += debt_card
+    transfer += debt_transfer
 
     # 2. Расходы за день
     day_expenses = db.query(Expense).filter(Expense.day_date == today, Expense.owner_withdrawal == False).all()
@@ -158,8 +194,16 @@ def get_dashboard_data(
             "id": t.id, "number": t.number, "name": t.name, "capacity": t.capacity,
             "status": t.status.value, "hall_id": t.hall_id,
             "hall_name": t.hall.name if t.hall else None,
+            "zone_type": (
+                getattr(t.hall, "zone_type", None) or "hall"
+                if t.hall else "hall"
+            ),
             "active_order_id": active_order.id if active_order else None,
-            "reserved_name": getattr(t, 'reserved_for', None), "reserved_at": t.reserved_at,
+            "active_order_total": active_order.total_amount if active_order else None,
+            "active_order_number": active_order.order_number if active_order else None,
+            "reserved_for": getattr(t, "reserved_for", None),
+            "reserved_phone": getattr(t, "reserved_phone", None),
+            "reserved_at": t.reserved_at,
         })
 
     # 4. Долги
@@ -189,7 +233,17 @@ def get_dashboard_data(
         },
         "orders": active_dicts,
         "tables": tables_data,
-        "halls": [{"id": h.id, "name": h.name, "sort_order": h.sort_order} for h in halls],
+        "halls": [
+            {
+                "id": h.id,
+                "name": h.name,
+                "sort_order": h.sort_order,
+                "description": h.description,
+                "zone_type": getattr(h, "zone_type", None) or "hall",
+                "tables_count": h.tables_count or 0,
+            }
+            for h in halls
+        ],
         "debts": {
             "clients": [{"id": d.id, "client_name": d.client_name, "amount": d.amount, "paid_amount": d.paid_amount} for d in client_debts],
             "suppliers": [{"id": s.id, "supplier": s.supplier, "amount": s.amount, "paid_amount": s.paid_amount} for s in supplier_debts],
@@ -211,7 +265,7 @@ def get_dashboard_data(
 def get_day_report(
     report_date: str = None,
     db: Session = Depends(get_db),
-    user: UserModel = Depends(get_current_user)
+    user: UserModel = Depends(require_effective_permission("reports_day"))
 ):
     """Отчёт за день"""
     day = report_date or date.today().isoformat()
@@ -241,10 +295,16 @@ def get_day_report(
         (o.discount_amount or 0) for o in orders
     )
 
-    # По способам оплаты
-    cash = sum(o.total_amount for o in orders if o.payment_method == PaymentMethod.cash)
-    card = sum(o.total_amount for o in orders if o.payment_method == PaymentMethod.card)
-    transfer = sum(o.total_amount for o in orders if o.payment_method == PaymentMethod.transfer)
+    # По способам оплаты — только оплаченные заказы, после скидки. Заказы
+    # в статусе debt сюда не попадают (станут paid после полного погашения,
+    # см. routers/debts.py: запись в FinanceTransaction формирует фактический
+    # кэш-флоу на день получения денег).
+    cash = sum((o.total_amount - (o.discount_amount or 0))
+               for o in orders if o.status == OrderStatus.paid and o.payment_method == PaymentMethod.cash)
+    card = sum((o.total_amount - (o.discount_amount or 0))
+               for o in orders if o.status == OrderStatus.paid and o.payment_method == PaymentMethod.card)
+    transfer = sum((o.total_amount - (o.discount_amount or 0))
+                   for o in orders if o.status == OrderStatus.paid and o.payment_method == PaymentMethod.transfer)
 
     # По типам
     dine_count = sum(1 for o in orders if o.order_type == OrderType.dine)
@@ -286,6 +346,19 @@ def get_day_report(
     ).all()
     total_expenses = sum(e.amount for e in day_expenses)
 
+    # Сервисный сбор за день (из FinanceTransaction)
+    from models import FinanceTransaction
+    from datetime import datetime as _dt, timedelta as _td
+    try:
+        day_dt = _dt.fromisoformat(day) if isinstance(day, str) else _dt.combine(day, _dt.min.time())
+    except Exception:
+        day_dt = _dt.combine(date.today(), _dt.min.time())
+    service_fee_total = db.query(func.coalesce(func.sum(FinanceTransaction.amount), 0.0)).filter(
+        FinanceTransaction.category == "service_fee",
+        FinanceTransaction.created_at >= day_dt,
+        FinanceTransaction.created_at < day_dt + _td(days=1)
+    ).scalar() or 0.0
+
     return {
         "date": day,
         "orders_count": len(orders),
@@ -294,6 +367,8 @@ def get_day_report(
         "dine_count": dine_count,
         "takeaway_count": takeaway_count,
         "total_revenue": round(total_revenue, 2),
+        "service_fee_total": round(service_fee_total, 2),
+        "gross_revenue": round(total_revenue + service_fee_total, 2),
         "total_debt": round(total_debt, 2),
         "total_free": round(total_free, 2),
         "total_discounts": round(total_discounts, 2),
@@ -314,6 +389,8 @@ def get_day_report(
                 "total": o.total_amount, "status": o.status.value,
                 "payment": o.payment_method.value if o.payment_method else None,
                 "type": o.order_type.value if o.order_type else None,
+                "items_count": sum(i.quantity for i in o.items if not getattr(i, 'is_cancelled', False)),
+                "created_at": o.created_at.isoformat() if o.created_at else None,
                 "closed_at": o.closed_at.isoformat() if o.closed_at else None
             }
             for o in orders
@@ -372,43 +449,111 @@ def get_my_sales(
 
 class BackupRequest(BaseModel):
     admin_password: str
+    # Список ключей групп (см. services/backup_service.BACKUP_GROUPS).
+    # ``None`` или пусто — все группы.
+    groups: Optional[List[str]] = None
+
+
+def _get_db_credentials() -> tuple[str, str, str, str, str]:
+    import os
+    try:
+        from database import DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASS
+        return DB_HOST, str(DB_PORT), DB_NAME, DB_USER, DB_PASS
+    except ImportError:
+        return (
+            os.getenv("DB_HOST", "localhost"),
+            str(os.getenv("DB_PORT", "5432")),
+            os.getenv("DB_NAME", "cafeos"),
+            os.getenv("DB_USER", "postgres"),
+            os.getenv("DB_PASS", ""),
+        )
+
+
+def _backup_dir() -> str:
+    import os
+    path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "backups")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _check_admin(user: UserModel, password: str) -> None:
+    from routers.auth import verify_password
+    if user.role.value != 'admin':
+        raise HTTPException(403, "Только администратор может выполнять эту операцию")
+    if not verify_password(password, user.password):
+        raise HTTPException(403, "Неверный пароль")
+
+
+@router.get("/backup/groups")
+def list_backup_groups(user: UserModel = Depends(require_permission("settings"))):
+    """Доступные группы данных для выборочного бэкапа/очистки."""
+    return {
+        "groups": [
+            {
+                "key": g.key,
+                "label": g.label,
+                "description": g.description,
+                "tables": list(g.tables),
+                "safe_to_clear": g.safe_to_clear,
+            }
+            for g in backup_service.BACKUP_GROUPS
+        ],
+        "default_clear": backup_service.default_clear_groups(),
+    }
+
 
 @router.post("/backup/create")
 def create_backup(
     data: BackupRequest,
     db: Session = Depends(get_db),
-    user: UserModel = Depends(require_permission("settings"))
+    user: UserModel = Depends(require_permission("settings")),
 ):
-    """Создать бекап БД (требует пароль администратора)"""
-    from routers.auth import verify_password
-    if user.role.value != 'admin':
-        raise HTTPException(403, "Только администратор может создавать бекапы")
-    if not verify_password(data.admin_password, user.password):
-        raise HTTPException(403, "Неверный пароль")
-    
-    import subprocess, os
-    from database import DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASS
-    
-    backup_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "backups")
-    os.makedirs(backup_dir, exist_ok=True)
-    
-    filename = f"cafeos_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.sql"
-    filepath = os.path.join(backup_dir, filename)
-    
-    env = os.environ.copy()
-    env["PGPASSWORD"] = DB_PASS
-    
+    """Создать бекап БД (требует пароль администратора).
+
+    Можно указать ``groups`` (список ключей групп) — будут забэкаплены
+    только выбранные. Если ``groups`` пуст или не передан — бэкап всей
+    БД.
+    """
+    import os
+    _check_admin(user, data.admin_password)
+
+    db_host, db_port, db_name, db_user, db_pass = _get_db_credentials()
+    filename = backup_service.build_backup_filename()
+    filepath = os.path.join(_backup_dir(), filename)
+
     try:
-        result = subprocess.run(
-            ["pg_dump", "-h", DB_HOST, "-p", DB_PORT, "-U", DB_USER, "-d", DB_NAME, "-f", filepath],
-            env=env, capture_output=True, text=True, timeout=60
+        meta = backup_service.create_backup_file(
+            db=db,
+            filepath=filepath,
+            groups=data.groups,
+            db_host=db_host,
+            db_port=db_port,
+            db_name=db_name,
+            db_user=db_user,
+            db_pass=db_pass,
         )
-        if result.returncode != 0:
-            raise HTTPException(500, f"Ошибка pg_dump: {result.stderr}")
-    except FileNotFoundError:
-        raise HTTPException(500, "pg_dump не найден. Убедитесь что PostgreSQL установлен и доступен в PATH")
-    
-    return {"success": True, "filename": filename, "path": filepath}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        _log.exception("create_backup failed")
+        tb = traceback.format_exc(limit=3)
+        raise HTTPException(
+            500,
+            f"Ошибка при создании бекапа: {type(e).__name__}: {e}\n{tb}",
+        )
+
+    size_mb = (
+        round(os.path.getsize(filepath) / (1024 * 1024), 2)
+        if os.path.exists(filepath) else 0
+    )
+    return {
+        "success": True,
+        "filename": filename,
+        "path": filepath,
+        "size_mb": size_mb,
+        "groups": meta.selected_groups,
+        "tables": meta.selected_tables,
+    }
 
 
 @router.post("/backup/restore")
@@ -416,35 +561,95 @@ def restore_backup(
     data: BackupRequest,
     filename: str = "",
     db: Session = Depends(get_db),
+    user: UserModel = Depends(require_permission("settings")),
+):
+    """Восстановить БД из бэкапа.
+
+    Файл выполняется одной транзакцией (``psql --single-transaction``
+    с ``ON_ERROR_STOP=1``). Если ``psql`` недоступен в PATH — то же
+    выполняется через SQLAlchemy.
+    """
+    import os
+    _check_admin(user, data.admin_password)
+
+    if not filename or "/" in filename or "\\" in filename or ".." in filename:
+        raise HTTPException(400, "Некорректное имя файла")
+
+    db_host, db_port, db_name, db_user, db_pass = _get_db_credentials()
+    filepath = os.path.join(_backup_dir(), filename)
+    if not os.path.exists(filepath):
+        raise HTTPException(404, f"Файл бекапа не найден: {filename}")
+
+    try:
+        msg = backup_service.restore_backup_file(
+            db=db,
+            filepath=filepath,
+            db_host=db_host,
+            db_port=db_port,
+            db_name=db_name,
+            db_user=db_user,
+            db_pass=db_pass,
+        )
+    except FileNotFoundError:
+        raise HTTPException(404, f"Файл бекапа не найден: {filename}")
+    except RuntimeError as e:
+        _log.exception("restore_backup failed")
+        raise HTTPException(500, f"Ошибка восстановления бекапа: {e}")
+    except Exception as e:
+        _log.exception("restore_backup failed")
+        tb = traceback.format_exc(limit=3)
+        raise HTTPException(
+            500,
+            f"Ошибка восстановления бекапа: {type(e).__name__}: {e}\n{tb}",
+        )
+
+    return {
+        "success": True,
+        "message": f"Бекап {filename} восстановлен",
+        "details": msg,
+    }
+
+
+@router.get("/backup/download/{filename}")
+def download_backup(
+    filename: str,
     user: UserModel = Depends(require_permission("settings"))
 ):
-    """Восстановить бекап (требует пароль администратора)"""
-    from routers.auth import verify_password
-    if user.role.value != 'admin':
-        raise HTTPException(403, "Только администратор")
-    if not verify_password(data.admin_password, user.password):
-        raise HTTPException(403, "Неверный пароль")
-    
-    import subprocess, os
-    from database import DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASS
-    
+    """Скачать файл бекапа."""
+    import os
+    from fastapi.responses import FileResponse
+    if "/" in filename or "\\" in filename or ".." in filename:
+        raise HTTPException(400, "Некорректное имя файла")
     backup_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "backups")
     filepath = os.path.join(backup_dir, filename)
     if not os.path.exists(filepath):
-        raise HTTPException(404, f"Файл бекапа не найден: {filename}")
-    
-    env = os.environ.copy()
-    env["PGPASSWORD"] = DB_PASS
-    
-    try:
-        result = subprocess.run(
-            ["psql", "-h", DB_HOST, "-p", DB_PORT, "-U", DB_USER, "-d", DB_NAME, "-f", filepath],
-            env=env, capture_output=True, text=True, timeout=120
-        )
-    except FileNotFoundError:
-        raise HTTPException(500, "psql не найден")
-    
-    return {"success": True, "message": f"Бекап {filename} восстановлен"}
+        raise HTTPException(404, "Файл бекапа не найден")
+    return FileResponse(filepath, media_type="application/sql", filename=filename)
+
+
+@router.post("/backup/upload")
+async def upload_backup(
+    request: Request,
+    user: UserModel = Depends(require_permission("settings"))
+):
+    """Загрузить файл бекапа с компьютера пользователя на сервер."""
+    import os
+    from fastapi import UploadFile
+    form = await request.form()
+    upload: UploadFile = form.get("file")  # type: ignore
+    if upload is None:
+        raise HTTPException(400, "Файл не передан")
+    backup_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "backups")
+    os.makedirs(backup_dir, exist_ok=True)
+    safe_name = os.path.basename(upload.filename or "uploaded.sql")
+    if not safe_name.endswith(".sql"):
+        safe_name += ".sql"
+    filepath = os.path.join(backup_dir, safe_name)
+    content = await upload.read()
+    with open(filepath, "wb") as f:
+        f.write(content)
+    size_mb = round(os.path.getsize(filepath) / (1024 * 1024), 2)
+    return {"success": True, "filename": safe_name, "size_mb": size_mb}
 
 
 @router.get("/backup/list")
@@ -464,29 +669,41 @@ def list_backups(user: UserModel = Depends(require_permission("settings"))):
 
 
 @router.post("/backup/clear-db")
-def clear_database(
+def clear_database_endpoint(
     data: BackupRequest,
     db: Session = Depends(get_db),
-    user: UserModel = Depends(require_permission("settings"))
+    user: UserModel = Depends(require_permission("settings")),
 ):
-    """Полная очистка БД (требует пароль администратора). Таблицы сохраняются."""
-    from routers.auth import verify_password
-    if user.role.value != 'admin':
-        raise HTTPException(403, "Только администратор")
-    if not verify_password(data.admin_password, user.password):
-        raise HTTPException(403, "Неверный пароль")
-    
-    from sqlalchemy import text
-    tables_to_clear = [
-        "cogs_entries", "receipts", "stock_write_offs", "finance_transactions",
-        "salary_components", "order_items", "orders", "debts", "expenses",
-        "supplier_invoices", "stock_receipts", "cash_shifts", "cash_balances",
-        "attendance"
-    ]
-    for t in tables_to_clear:
-        try:
-            db.execute(text(f"DELETE FROM {t}"))
-        except Exception:
-            pass
-    db.commit()
-    return {"success": True, "message": "База данных очищена (пользователи и меню сохранены)"}
+    """Очистка БД (требует пароль администратора).
+
+    Можно указать ``groups`` — будут очищены только выбранные группы.
+    Если ``groups`` пуст или не передан, очищаются группы по умолчанию
+    (заказы, финансы, склад, кадры, долги). Группы ``users``, ``menu``,
+    ``settings`` по умолчанию **не** очищаются — их можно явно указать
+    в ``groups``.
+    """
+    _check_admin(user, data.admin_password)
+
+    try:
+        cleared, errors = backup_service.clear_database(
+            db, data.groups, preserve_user_id=user.id,
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        _log.exception("clear_database failed")
+        tb = traceback.format_exc(limit=3)
+        raise HTTPException(
+            500,
+            f"Ошибка очистки БД: {type(e).__name__}: {e}\n{tb}",
+        )
+
+    msg = f"База данных очищена ({len(cleared)} таблиц)"
+    if errors:
+        msg += f". Предупреждения: {'; '.join(errors[:3])}"
+    return {
+        "success": True,
+        "message": msg,
+        "cleared": cleared,
+        "errors": errors,
+    }

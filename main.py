@@ -43,10 +43,30 @@ app = FastAPI(
     version="1.0.0"
 )
 
-# CORS — разрешить подключения с десктопных клиентов и Android
+# Проверка секретного ключа JWT — нельзя стартовать на дефолте.
+# Если CAFEOS_ALLOW_DEFAULT_SECRET=1, разрешаем (для локальной разработки).
+import os as _os
+from routers.auth import SECRET_KEY as _SK
+if (_SK == "cafeos-secret-key-change-in-production"
+        and _os.getenv("CAFEOS_ALLOW_DEFAULT_SECRET") != "1"):
+    raise RuntimeError(
+        "SECRET_KEY не задан. Установите переменную окружения SECRET_KEY "
+        "(или CAFEOS_ALLOW_DEFAULT_SECRET=1 на dev-машине)."
+    )
+
+# CORS — список origin задаётся через переменную окружения
+# CAFEOS_CORS_ORIGINS (через запятую). По умолчанию запрещаем всё,
+# кроме localhost для разработки. В продакшене укажите конкретные IP.
+_cors = _os.getenv("CAFEOS_CORS_ORIGINS", "").strip()
+if _cors == "*":
+    _cors_origins = ["*"]
+elif _cors:
+    _cors_origins = [o.strip() for o in _cors.split(",") if o.strip()]
+else:
+    _cors_origins = ["http://localhost", "http://127.0.0.1"]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # В продакшене указать конкретные IP
+    allow_origins=_cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -136,8 +156,27 @@ app.state.ws_manager = manager
 
 @app.websocket("/ws/{client_id}")
 async def websocket_endpoint(websocket: WebSocket, client_id: str):
-    user = websocket.query_params.get("user", "unknown")
-    role = websocket.query_params.get("role", "waiter")
+    # Аутентификация через JWT в query-параметре `token=...` или
+    # первом подпротоколе. Без валидного токена соединение закрываем
+    # — иначе WS даёт неавторизованный канал на чтение и подмену
+    # event'ов всем подключённым клиентам.
+    from routers.auth import SECRET_KEY
+    import jwt as _jwt
+    token = websocket.query_params.get("token")
+    payload = None
+    if token:
+        try:
+            payload = _jwt.decode(token, SECRET_KEY, algorithms=["HS256"])
+        except Exception:
+            payload = None
+    if payload is None:
+        # До accept() websocket.close() не отправляет код клиенту,
+        # поэтому сначала accept, потом close с явной причиной.
+        await websocket.accept()
+        await websocket.close(code=4401, reason="Invalid or missing token")
+        return
+    user = str(payload.get("user_id") or payload.get("username") or "user")
+    role = str(payload.get("role") or "waiter")
     await manager.connect(websocket, client_id, user, role)
     try:
         while True:
