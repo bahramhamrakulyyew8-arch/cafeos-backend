@@ -1,14 +1,14 @@
-"""CaféOS — Роутер категорий меню"""
-from fastapi import APIRouter, Depends, HTTPException
+"""Oguzon — Роутер категорий меню"""
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
 from typing import Optional
 from database import get_db
 from models import MenuCategoryItem
-from routers.auth import get_current_user, require_manager_or_admin, require_permission
+from routers.auth import get_current_user, require_manager_or_admin, require_permission, require_effective_permission
 from models import User
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(get_current_user)])
 
 
 class CategoryCreate(BaseModel):
@@ -39,8 +39,9 @@ def get_categories(db: Session = Depends(get_db)):
 
 
 @router.post("/")
-def create_category(data: CategoryCreate, db: Session = Depends(get_db),
-                    user: User = Depends(require_permission("menu"))):
+async def create_category(data: CategoryCreate, request: Request,
+                          db: Session = Depends(get_db),
+                          user: User = Depends(require_effective_permission("menu"))):
     existing = db.query(MenuCategoryItem).filter(MenuCategoryItem.key == data.key).first()
     if existing:
         raise HTTPException(400, f"Категория с ключом '{data.key}' уже существует")
@@ -48,12 +49,16 @@ def create_category(data: CategoryCreate, db: Session = Depends(get_db),
     db.add(cat)
     db.commit()
     db.refresh(cat)
+    ws = getattr(request.app.state, 'ws_manager', None)
+    if ws:
+        await ws.broadcast({"event": "menu_updated"})
     return {"id": cat.id, "key": cat.key, "name": cat.name, "emoji": cat.emoji}
 
 
 @router.put("/{cat_id}")
-def update_category(cat_id: int, data: CategoryUpdate, db: Session = Depends(get_db),
-                    user: User = Depends(require_permission("menu"))):
+async def update_category(cat_id: int, data: CategoryUpdate, request: Request,
+                          db: Session = Depends(get_db),
+                          user: User = Depends(require_effective_permission("menu"))):
     cat = db.query(MenuCategoryItem).filter(MenuCategoryItem.id == cat_id).first()
     if not cat:
         raise HTTPException(404, "Категория не найдена")
@@ -64,23 +69,30 @@ def update_category(cat_id: int, data: CategoryUpdate, db: Session = Depends(get
     if data.sort_order is not None:
         cat.sort_order = data.sort_order
     db.commit()
+    ws = getattr(request.app.state, 'ws_manager', None)
+    if ws:
+        await ws.broadcast({"event": "menu_updated"})
     return {"id": cat.id, "key": cat.key, "name": cat.name, "emoji": cat.emoji}
 
 
 @router.delete("/{cat_id}")
-def delete_category(cat_id: int, db: Session = Depends(get_db),
-                    user: User = Depends(require_permission("menu"))):
+async def delete_category(cat_id: int, request: Request,
+                          db: Session = Depends(get_db),
+                          user: User = Depends(require_effective_permission("menu"))):
     cat = db.query(MenuCategoryItem).filter(MenuCategoryItem.id == cat_id).first()
     if not cat:
         raise HTTPException(404, "Категория не найдена")
     cat.is_active = False
     db.commit()
+    ws = getattr(request.app.state, 'ws_manager', None)
+    if ws:
+        await ws.broadcast({"event": "menu_updated"})
     return {"success": True}
 
 
 @router.post("/seed-defaults")
-def seed_defaults(db: Session = Depends(get_db),
-                  user: User = Depends(require_permission("menu"))):
+async def seed_defaults(request: Request, db: Session = Depends(get_db),
+                        user: User = Depends(require_effective_permission("menu"))):
     """Создать стандартные категории если их нет"""
     defaults = [
         ("food", "Блюда", "🍽️", 1),
@@ -94,4 +106,8 @@ def seed_defaults(db: Session = Depends(get_db),
             db.add(MenuCategoryItem(key=key, name=name, emoji=emoji, sort_order=order))
             created += 1
     db.commit()
+    if created > 0:
+        ws = getattr(request.app.state, 'ws_manager', None)
+        if ws:
+            await ws.broadcast({"event": "menu_updated"})
     return {"created": created}

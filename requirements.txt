@@ -1,4 +1,4 @@
-# CaféOS — Backend зависимости
+# Oguzon — Backend зависимости
 fastapi==0.111.0
 uvicorn[standard]==0.29.0
 sqlalchemy==2.0.30
@@ -8,3 +8,8 @@ bcrypt==4.1.3
 pyjwt==2.8.0
 python-multipart==0.0.9
 aiofiles==23.2.1
+# Защитный слой (Ed25519 + AES-256-GCM + HWID).
+# Эти пакеты обязательны: protection/crypto_box.py и protection/license_token.py
+# не загрузятся без них, и сервер не стартует.
+cryptography==43.0.1
+pynacl==1.5.0
